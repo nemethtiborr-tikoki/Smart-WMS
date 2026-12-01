@@ -5,7 +5,7 @@ from flask import Flask, render_template, request, redirect, url_for, session, f
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
-from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, RackLayout, RackSlot, PutawayRule, LocationDimensions, TaskPallet, now
+from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, RackLayout, RackSlot, LocationFloor, PutawayRule, LocationDimensions, TaskPallet, now
 from services import process, inventory, recommend, recommend_detailed, StockError, amount, safe_lot, pallet_dimension, location_fits_pallet
 from occupancy import warehouse_occupancy, location_utilization
 import qrcode
@@ -164,6 +164,40 @@ def edit_product(pid):
         g.db.commit();flash('Karta upravená.','success');return redirect(url_for('products'))
     return render_template('edit_product.html',p=p)
 
+def parse_floor_level(raw):
+    try:
+        value=int(raw)
+    except (ValueError,TypeError):
+        raise StockError('Poschodie musí byť celé číslo od 0 do 20.')
+    if not 0 <= value <= 20:raise StockError('Poschodie musí byť v rozsahu 0 až 20.')
+    return value
+
+
+def recorded_floor(db, lid):
+    slot=db.scalar(select(RackSlot).where(RackSlot.location_id==lid))
+    if slot is not None:return slot.level
+    stored=db.get(LocationFloor,lid)
+    return stored.level if stored is not None else 0
+
+
+def change_location_floor(db, loc, new_level):
+    slot=db.scalar(select(RackSlot).where(RackSlot.location_id==loc.id).with_for_update())
+    if slot is not None:
+        rack=db.get(MapObject,slot.rack_id)
+        layout=db.get(RackLayout,slot.rack_id)
+        if rack is None or layout is None:raise StockError('Regál nemá platnú konfiguráciu.')
+        if new_level>layout.levels:raise StockError('Regál nemá zvolené poschodie. Najprv uprav konfiguráciu regálu.')
+        other=db.scalar(select(RackSlot.id).where(RackSlot.rack_id==slot.rack_id,RackSlot.level==new_level,RackSlot.bay==slot.bay,RackSlot.id!=slot.id))
+        if other is not None:raise StockError('Na tomto poschodí je rovnaké miesto už obsadené. Zmeň miesto cez detail regálu.')
+        x,y=rack_slot_coordinates(rack,new_level,slot.bay,layout.levels,layout.bays)
+        map_geometry(x,y,8,11)
+        slot.level=new_level;loc.x=x;loc.y=y
+    floor=db.get(LocationFloor,loc.id)
+    if floor is None:
+        floor=LocationFloor(location_id=loc.id,level=new_level)
+        db.add(floor)
+    else:floor.level=new_level
+
 @app.route('/locations',methods=['GET','POST'])
 @roles('admin','manager','operator')
 @form_or_error
@@ -181,6 +215,8 @@ def locations():
             if x<0 or y<0 or x>99 or y>99:raise StockError('Súradnice mapy musia byť 0–99.')
             l=Location(warehouse_id=getint('warehouse_id'),code=code[:80],zone=request.form.get('zone','Všeobecná')[:80],capacity=amount(request.form.get('capacity','20')),x=x,y=y,width=1,height=1)
             g.db.add(l);g.db.flush()
+            floor=parse_floor_level(request.form.get('floor_level','0'))
+            g.db.add(LocationFloor(location_id=l.id,level=floor))
             width=pallet_dimension(request.form.get('pallet_width_cm','80'),'Šírka pozície')
             depth=pallet_dimension(request.form.get('pallet_depth_cm','120'),'Hĺbka pozície')
             h_raw=request.form.get('max_height_cm','').strip()
@@ -191,7 +227,7 @@ def locations():
     ls=g.db.execute(select(Location).order_by(Location.code)).scalars().all()
     stocks=g.db.execute(select(Stock).where(Stock.qty>0)).scalars().all()
     occupied={l.id:len([s for s in stocks if s.location_id==l.id]) for l in ls}
-    return render_template('locations.html',warehouses=wh,locations=ls,occupied=occupied,dimensions={d.location_id:d for d in g.db.scalars(select(LocationDimensions)).all()},floors={r.location_id:r.level for r in g.db.scalars(select(RackSlot)).all()})
+    return render_template('locations.html',warehouses=wh,locations=ls,occupied=occupied,dimensions={d.location_id:d for d in g.db.scalars(select(LocationDimensions)).all()},floors={**{f.location_id:f.level for f in g.db.scalars(select(LocationFloor)).all()}, **{r.location_id:r.level for r in g.db.scalars(select(RackSlot)).all()}})
 
 @app.route('/warehouses/<int:wid>/edit', methods=['GET', 'POST'])
 @roles('admin','manager')
@@ -242,13 +278,16 @@ def edit_location(lid):
         duplicate = g.db.scalar(select(Location.id).where(Location.warehouse_id == loc.warehouse_id, Location.code == code, Location.id != loc.id))
         if duplicate is not None:
             raise StockError('V tomto sklade už existuje pozícia s rovnakým kódom.')
-        old = f'{loc.code} / {loc.zone} / {loc.capacity} / {loc.x},{loc.y} / blocked={loc.blocked}'
+        new_floor=parse_floor_level(request.form.get('floor_level',str(recorded_floor(g.db,loc.id))))
+        old_floor=recorded_floor(g.db,loc.id)
+        old = f'{loc.code} / {loc.zone} / {loc.capacity} / {loc.x},{loc.y} / blocked={loc.blocked}; floor={old_floor}'
         loc.code = code
         loc.zone = zone
         loc.capacity = capacity
         loc.x = x
         loc.y = y
         loc.blocked = request.form.get('blocked') == 'on'
+        change_location_floor(g.db,loc,new_floor)
         d=g.db.get(LocationDimensions,loc.id)
         if d is None:
             d=LocationDimensions(location_id=loc.id)
@@ -262,7 +301,7 @@ def edit_location(lid):
         flash('Skladová pozícia bola upravená.', 'success')
         return redirect(url_for('warehouse_map', w=loc.warehouse_id) if request.form.get('return_to') == 'map' else url_for('locations'))
     occupied = g.db.scalar(select(func.count(Stock.id)).where(Stock.location_id == loc.id, Stock.qty > 0)) or 0
-    return render_template('edit_location.html', loc=loc, occupied=occupied, dims=g.db.get(LocationDimensions,loc.id), return_to=request.args.get('return_to', 'locations'))
+    return render_template('edit_location.html', loc=loc, occupied=occupied, dims=g.db.get(LocationDimensions,loc.id), floor_level=recorded_floor(g.db,loc.id), return_to=request.args.get('return_to', 'locations'))
 
 @app.post('/locations/<int:lid>/toggle')
 @roles('admin','manager')
@@ -478,6 +517,7 @@ def rack_generate(rid):
         g.db.add(loc);g.db.flush()
         g.db.add(LocationDimensions(location_id=loc.id,width_cm=width,depth_cm=depth,max_height_cm=mh))
         g.db.add(RackSlot(rack_id=rid,location_id=loc.id,level=level,bay=bay))
+        g.db.add(LocationFloor(location_id=loc.id,level=level))
     g.db.add(Audit(user_id=g.user.id,action='rack.generate',detail=f'rack={rid}; count={len(pending)}'))
     g.db.commit();flash(f'Vytvorených {len(pending)} nových pozícií.','success')
     return redirect(url_for('rack_detail',rid=rid))
@@ -498,6 +538,9 @@ def rack_assign(rid):
     x,y=rack_slot_coordinates(rack,level,bay,layout.levels,layout.bays)
     loc.x=x;loc.y=y
     g.db.add(RackSlot(rack_id=rid,location_id=lid,level=level,bay=bay))
+    floor=g.db.get(LocationFloor,lid)
+    if floor is None:g.db.add(LocationFloor(location_id=lid,level=level))
+    else:floor.level=level
     g.db.add(Audit(user_id=g.user.id,action='rack.assign',detail=f'rack={rid};location={lid};level={level};bay={bay}'))
     g.db.commit();flash('Existujúca pozícia bola priradená bez zmeny zásob.','success')
     return redirect(url_for('rack_detail',rid=rid))
@@ -519,6 +562,9 @@ def edit_rack_slot(rid,lid):
     map_geometry(x,y,8,11)
     old=f'{slot.level}-{slot.bay}'
     slot.level=level;slot.bay=bay;loc.x=x;loc.y=y
+    floor=g.db.get(LocationFloor,lid)
+    if floor is None:g.db.add(LocationFloor(location_id=lid,level=level))
+    else:floor.level=level
     g.db.add(Audit(user_id=g.user.id,action='rack.slot.edit',detail=f'rack={rid};location={lid};pred={old};po={level}-{bay}'))
     g.db.commit();flash('Umiestnenie pozície v regáli bolo upravené.','success')
     return redirect(url_for('rack_detail',rid=rid))
@@ -530,6 +576,9 @@ def rack_unassign(rid,lid):
     from flask import g
     link=g.db.scalar(select(RackSlot).where(RackSlot.rack_id==rid,RackSlot.location_id==lid))
     if link is None:abort(404)
+    floor=g.db.get(LocationFloor,lid)
+    if floor is None:g.db.add(LocationFloor(location_id=lid,level=link.level))
+    else:floor.level=link.level
     g.db.delete(link)
     g.db.add(Audit(user_id=g.user.id,action='rack.unassign',detail=f'rack={rid};location={lid}'))
     g.db.commit();flash('Pozícia odpojená od regálu, zásoby zostali nedotknuté.','success')
@@ -725,8 +774,7 @@ def label(kind,oid):
 FLOOR_COLORS={0:('#ffffff','#121212','Biela'),1:('#ffe15a','#121212','Žltá'),2:('#e34a4a','#ffffff','Červená'),3:('#39a66d','#ffffff','Zelená'),4:('#347bdb','#ffffff','Modrá'),5:('#ee8bc9','#121212','Ružová')}
 
 def location_floor(db, loc_id):
-    slot=db.scalar(select(RackSlot).where(RackSlot.location_id==loc_id))
-    return slot.level if slot else 0
+    return recorded_floor(db,loc_id)
 
 def barcode_svg(value):
     drawing=createBarcodeDrawing('Code128',value=value,barHeight=38,barWidth=1.15,humanReadable=False)

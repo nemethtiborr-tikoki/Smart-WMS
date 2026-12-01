@@ -1,3 +1,9 @@
+## 1.3.2 – Poschodia pri tvorbe a editovaní lokácií
+- Výber poschodia 0–20 priamo na stránke Lokácie.
+- Trvalé uloženie samostatných lokácií, synchronizácia s regálmi.
+- Kontrola existujúceho miesta a maximálneho poschodia regálu.
+- Správna farba tlačených štítkov mimo regálov.
+
 # SmartWMS v1.3.1
 - Fyzické rozmery paletových pozícií a kontrola výšky pri inteligentnom zaskladnení.
 - Farebné tlačové štítky Code128 podľa poschodia 0–5.

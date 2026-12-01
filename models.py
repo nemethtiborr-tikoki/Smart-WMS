@@ -69,6 +69,13 @@ class RackSlot(Base):
     rack=relationship('MapObject')
     __table_args__=(UniqueConstraint('rack_id','level','bay',name='uq_rack_level_bay'),)
 
+class LocationFloor(Base):
+    """Standalone floor of a location; rack_slots remains the authoritative rack placement."""
+    __tablename__='location_floors'
+    location_id=Column(Integer,ForeignKey('locations.id'),primary_key=True)
+    level=Column(Integer,nullable=False,default=0)
+    location=relationship('Location')
+
 class PutawayRule(Base):
     """Warehouse/zone-level configuration. Adding this table preserves existing inventory."""
     __tablename__='putaway_rules'
