@@ -1,0 +1,1 @@
+{% extends 'base.html' %}{% block heading %}Audit{% endblock %}{% block content %}<div class="panel"><table><tr><th>ID</th><th>Čas (UTC)</th><th>Používateľ ID</th><th>Operácia</th><th>Detail</th></tr>{% for a in audit %}<tr><td>{{a.id}}</td><td>{{a.timestamp}}</td><td>{{a.user_id}}</td><td>{{a.action}}</td><td>{{a.detail}}</td></tr>{% endfor %}</table></div>{% endblock %}

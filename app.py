@@ -1,0 +1,356 @@
+import os, secrets, io
+from functools import wraps
+from decimal import Decimal
+from flask import Flask, render_template, request, redirect, url_for, session, flash, abort, Response, jsonify
+from werkzeug.security import generate_password_hash, check_password_hash
+from sqlalchemy import select, func
+from sqlalchemy.exc import IntegrityError
+from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, now
+from services import process, inventory, recommend, StockError, amount, safe_lot
+import qrcode
+import qrcode.image.svg
+
+app=Flask(__name__)
+app.config['SECRET_KEY']=os.getenv('SECRET_KEY') or (secrets.token_urlsafe(32) if os.getenv('APP_ENV')!='production' else None)
+if not app.config['SECRET_KEY']: raise RuntimeError('Set SECRET_KEY on production')
+app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax',SESSION_COOKIE_SECURE=os.getenv('APP_ENV')=='production',MAX_CONTENT_LENGTH=2*1024*1024)
+Base.metadata.create_all(engine) # Fresh install. Later schema changes require Alembic migrations.
+
+@app.before_request
+def context():
+    from flask import g
+    g.db=Session()
+    g.user=g.db.get(User,session.get('uid')) if session.get('uid') else None
+    if request.method in ('POST','PUT','PATCH','DELETE'):
+        if not session.get('csrf') or not secrets.compare_digest(request.form.get('_csrf',''),session['csrf']): abort(400,'Neplatný bezpečnostný token.')
+    if 'csrf' not in session: session['csrf']=secrets.token_urlsafe(24)
+
+@app.teardown_request
+def close(exception=None):
+    from flask import g
+    if hasattr(g,'db'):
+        if exception: g.db.rollback()
+        g.db.close()
+
+@app.context_processor
+def inject():
+    from flask import g
+    return {'me':getattr(g,'user',None),'csrf':session.get('csrf',''),'app_name':'SmartWMS','fmt':lambda v: f'{v:,.3f}'.replace(',',' ').replace('.',',') if v is not None else '–'}
+
+def login_required(fn):
+    @wraps(fn)
+    def inner(*args,**kwargs):
+        from flask import g
+        if not g.user or not g.user.active: return redirect(url_for('login'))
+        return fn(*args,**kwargs)
+    return inner
+
+def roles(*allowed):
+    def decorate(fn):
+        @wraps(fn)
+        @login_required
+        def inner(*args,**kwargs):
+            from flask import g
+            if g.user.role not in allowed: abort(403)
+            return fn(*args,**kwargs)
+        return inner
+    return decorate
+
+def save_action(action,detail=''):
+    from flask import g
+    g.db.add(Audit(user_id=g.user.id if g.user else None,action=action,detail=detail))
+    g.db.commit()
+
+def getint(key,required=True):
+    val=request.form.get(key,'')
+    if not val:
+        if required: raise StockError(f'Chýba pole {key}.')
+        return None
+    try: return int(val)
+    except ValueError: raise StockError('Neplatné ID.')
+
+def form_or_error(fn):
+    @wraps(fn)
+    def inner(*a,**k):
+        from flask import g
+        try:return fn(*a,**k)
+        except (StockError,ValueError,IntegrityError) as e:
+            g.db.rollback();flash(f'Operácia nebola uložená: {str(e)[:250]}','error')
+            return redirect(request.referrer if request.referrer and request.referrer.startswith(request.host_url) else url_for('dashboard'))
+    return inner
+
+@app.route('/health')
+def health():
+    from flask import g
+    g.db.execute(select(func.count(User.id))).scalar_one()
+    return jsonify(ok=True)
+
+@app.route('/setup',methods=['GET','POST'])
+def setup():
+    from flask import g
+    if g.db.scalar(select(func.count(User.id)))>0: abort(404)
+    token=os.getenv('SETUP_TOKEN','')
+    if not token: abort(503,'Pred prvým spustením nastav SETUP_TOKEN.')
+    if request.method=='POST':
+        if not secrets.compare_digest(request.form.get('setup_token',''),token): flash('Neplatný aktivačný token.','error')
+        elif len(request.form.get('password',''))<12: flash('Heslo musí mať minimálne 12 znakov.','error')
+        else:
+            username=request.form.get('username','admin').strip()
+            if not username or len(username)>80: flash('Neplatné používateľské meno.','error')
+            else:
+                g.db.add(User(username=username,password_hash=generate_password_hash(request.form['password']),role='admin'))
+                g.db.commit(); flash('Administrátor vytvorený. Prihlás sa.','success');return redirect(url_for('login'))
+    return render_template('setup.html')
+
+@app.route('/login',methods=['GET','POST'])
+def login():
+    from flask import g
+    if g.db.scalar(select(func.count(User.id)))==0: return redirect(url_for('setup'))
+    if request.method=='POST':
+        user=g.db.scalar(select(User).where(User.username==request.form.get('username','')))
+        if user and user.active and check_password_hash(user.password_hash,request.form.get('password','')):
+            session.clear();session['uid']=user.id;session['csrf']=secrets.token_urlsafe(24)
+            return redirect(url_for('dashboard'))
+        flash('Nesprávne prihlasovacie údaje.','error')
+    return render_template('login.html')
+
+@app.post('/logout')
+@login_required
+def logout():session.clear();return redirect(url_for('login'))
+
+@app.get('/')
+@login_required
+def dashboard():
+    from flask import g
+    rows=g.db.execute(select(Product).where(Product.active==True).order_by(Product.name)).scalars().all()
+    stocks=g.db.execute(select(Stock).where(Stock.qty>0)).scalars().all()
+    total={p.id:sum((s.qty for s in stocks if s.product_id==p.id),Decimal(0)) for p in rows}
+    low=[p for p in rows if total[p.id]<=p.min_qty and p.min_qty>0]
+    recent=g.db.execute(select(Movement).order_by(Movement.id.desc()).limit(12)).scalars().all()
+    return render_template('dashboard.html',products=rows,totals=total,low=low,recent=recent,stock_count=len(stocks))
+
+@app.route('/products',methods=['GET','POST'])
+@roles('admin','manager','operator')
+@form_or_error
+def products():
+    from flask import g
+    if request.method=='POST':
+        sku=request.form.get('sku','').strip().upper();name=request.form.get('name','').strip()
+        unit=request.form.get('unit','ks')
+        if not sku or not name or len(sku)>80 or len(name)>200:raise StockError('Zadaj platný kód a názov.')
+        if unit not in ['ks','g','kg','m','l','bal']:raise StockError('Nepodporovaná jednotka.')
+        p=Product(sku=sku,name=name,unit=unit,category=request.form.get('category','Tovar')[:50],min_qty=amount(request.form.get('min_qty','0'),False),max_qty=amount(request.form.get('max_qty','0'),False),preferred_zone=request.form.get('preferred_zone','').strip()[:80],barcode=request.form.get('barcode','').strip()[:120]);g.db.add(p)
+        g.db.flush();g.db.add(Audit(user_id=g.user.id,action='product.create',detail=f'{p.id}:{sku}'));g.db.commit();flash('Skladová karta vytvorená.','success');return redirect(url_for('products'))
+    rows=g.db.execute(select(Product).order_by(Product.name)).scalars().all()
+    return render_template('products.html',products=rows)
+
+@app.route('/products/<int:pid>/edit',methods=['GET','POST'])
+@roles('admin','manager')
+@form_or_error
+def edit_product(pid):
+    from flask import g
+    p=g.db.get(Product,pid)
+    if not p:abort(404)
+    if request.method=='POST':
+        name=request.form.get('name','').strip()
+        if not name:raise StockError('Názov je povinný.')
+        p.name=name[:200];p.min_qty=amount(request.form.get('min_qty','0'),False)
+        p.max_qty=amount(request.form.get('max_qty','0'),False)
+        p.preferred_zone=request.form.get('preferred_zone','').strip()[:80];p.active='active' in request.form
+        g.db.add(Audit(user_id=g.user.id,action='product.edit',detail=str(pid)))
+        g.db.commit();flash('Karta upravená.','success');return redirect(url_for('products'))
+    return render_template('edit_product.html',p=p)
+
+@app.route('/locations',methods=['GET','POST'])
+@roles('admin','manager','operator')
+@form_or_error
+def locations():
+    from flask import g
+    if request.method=='POST':
+        if g.user.role not in ('admin','manager'):abort(403)
+        code=request.form.get('code','').strip().upper();name=request.form.get('name','').strip()
+        if not code:raise StockError('Kód je povinný.')
+        if request.form.get('entity')=='warehouse':
+            if not name:raise StockError('Názov je povinný.')
+            g.db.add(Warehouse(code=code[:40],name=name[:160]))
+        else:
+            x,y=int(request.form.get('x','0')),int(request.form.get('y','0'))
+            if x<0 or y<0 or x>99 or y>99:raise StockError('Súradnice mapy musia byť 0–99.')
+            l=Location(warehouse_id=getint('warehouse_id'),code=code[:80],zone=request.form.get('zone','Všeobecná')[:80],capacity=amount(request.form.get('capacity','20')),x=x,y=y,width=1,height=1)
+            g.db.add(l)
+        g.db.commit();flash('Záznam vytvorený.','success');return redirect(url_for('locations'))
+    wh=g.db.execute(select(Warehouse).order_by(Warehouse.code)).scalars().all()
+    ls=g.db.execute(select(Location).order_by(Location.code)).scalars().all()
+    stocks=g.db.execute(select(Stock).where(Stock.qty>0)).scalars().all()
+    occupied={l.id:len([s for s in stocks if s.location_id==l.id]) for l in ls}
+    return render_template('locations.html',warehouses=wh,locations=ls,occupied=occupied)
+
+@app.post('/locations/<int:lid>/toggle')
+@roles('admin','manager')
+def toggle_location(lid):
+    from flask import g
+    l=g.db.get(Location,lid)
+    if not l:abort(404)
+    l.blocked=not l.blocked;save_action('location.block',f'{lid}:{l.blocked}');return redirect(url_for('locations'))
+
+@app.get('/map')
+@login_required
+def warehouse_map():
+    from flask import g
+    wh=g.db.execute(select(Warehouse).order_by(Warehouse.id)).scalars().all()
+    selected=request.args.get('w',type=int) or (wh[0].id if wh else 0)
+    locations=g.db.execute(select(Location).where(Location.warehouse_id==selected)).scalars().all()
+    stocks=g.db.execute(select(Stock).where(Stock.qty>0)).scalars().all()
+    occupied={l.id:len([s for s in stocks if s.location_id==l.id]) for l in locations}
+    return render_template('map.html',warehouses=wh,selected=selected,locations=locations,occupied=occupied)
+
+@app.route('/operations',methods=['GET','POST'])
+@roles('admin','manager','operator')
+@form_or_error
+def operations():
+    from flask import g
+    if request.method=='POST':
+        kind=request.form.get('kind')
+        src=getint('source_id',False);dst=getint('dest_id',False);pid=getint('product_id')
+        process(g.db,kind,pid,request.form.get('qty',''),g.user.id,src,dst,request.form.get('lot',''),request.form.get('reference',''),request.form.get('note',''))
+        g.db.commit();flash('Skladový pohyb uložený.','success');return redirect(url_for('operations'))
+    ps=g.db.execute(select(Product).where(Product.active==True).order_by(Product.name)).scalars().all()
+    ls=g.db.execute(select(Location).order_by(Location.code)).scalars().all()
+    movements=g.db.execute(select(Movement).order_by(Movement.id.desc()).limit(60)).scalars().all()
+    return render_template('operations.html',products=ps,locations=ls,movements=movements)
+
+@app.get('/putaway')
+@login_required
+def putaway():
+    from flask import g
+    ps=g.db.execute(select(Product).where(Product.active==True).order_by(Product.name)).scalars().all()
+    pid=request.args.get('p',type=int)
+    results=recommend(g.db,pid)[:20] if pid else []
+    return render_template('putaway.html',products=ps,pid=pid,results=results)
+
+@app.route('/inventory',methods=['GET','POST'])
+@roles('admin','manager','operator')
+@form_or_error
+def inventory_page():
+    from flask import g
+    if request.method=='POST':
+        inventory(g.db,getint('product_id'),getint('location_id'),request.form.get('lot',''),request.form.get('actual',''),g.user.id)
+        g.db.commit();flash('Inventúra zaúčtovaná.','success');return redirect(url_for('inventory_page'))
+    ps=g.db.execute(select(Product).where(Product.active==True).order_by(Product.name)).scalars().all()
+    ls=g.db.execute(select(Location).order_by(Location.code)).scalars().all()
+    counts=g.db.execute(select(Count).order_by(Count.id.desc()).limit(40)).scalars().all()
+    return render_template('inventory.html',products=ps,locations=ls,counts=counts)
+
+@app.route('/tasks',methods=['GET','POST'])
+@roles('admin','manager','operator')
+@form_or_error
+def tasks():
+    from flask import g
+    if request.method=='POST':
+        kind=request.form.get('kind','')
+        if kind not in ('receipt','issue','transfer'):raise StockError('Neplatný typ úlohy.')
+        p=getint('product_id');src=getint('source_id',False);dst=getint('dest_id',False)
+        if kind=='receipt' and not dst or kind=='issue' and not src or kind=='transfer' and (not src or not dst or src==dst):raise StockError('Doplň správne pozície.')
+        g.db.add(Task(kind=kind,product_id=p,source_id=src,dest_id=dst,qty=amount(request.form.get('qty','')),lot=safe_lot(request.form.get('lot','')),reference=request.form.get('reference','')[:100]))
+        g.db.commit();flash('Úloha vytvorená.','success');return redirect(url_for('tasks'))
+    rows=g.db.execute(select(Task).order_by(Task.id.desc()).limit(100)).scalars().all()
+    ps=g.db.execute(select(Product).where(Product.active==True).order_by(Product.name)).scalars().all()
+    ls=g.db.execute(select(Location).order_by(Location.code)).scalars().all()
+    return render_template('tasks.html',tasks=rows,products=ps,locations=ls)
+
+@app.post('/tasks/<int:tid>/complete')
+@roles('admin','manager','operator')
+@form_or_error
+def complete_task(tid):
+    from flask import g
+    task=g.db.execute(select(Task).where(Task.id==tid).with_for_update()).scalar_one_or_none()
+    if not task:abort(404)
+    if task.status!='open':raise StockError('Úloha už bola spracovaná.')
+    process(g.db,task.kind,task.product_id,task.qty,g.user.id,task.source_id,task.dest_id,task.lot,task.reference,note=f'Úloha #{tid}')
+    task.status='done';task.completed_at=now();task.assigned_id=g.user.id
+    g.db.commit();flash('Úloha vykonaná a zaúčtovaná.','success');return redirect(url_for('tasks'))
+
+@app.post('/tasks/<int:tid>/cancel')
+@roles('admin','manager')
+def cancel_task(tid):
+    from flask import g
+    t=g.db.execute(select(Task).where(Task.id==tid).with_for_update()).scalar_one_or_none()
+    if not t:abort(404)
+    if t.status=='open':t.status='cancelled';save_action('task.cancel',str(tid))
+    return redirect(url_for('tasks'))
+
+@app.get('/stock')
+@login_required
+def stock():
+    from flask import g
+    rows=g.db.execute(select(Stock).where(Stock.qty>0).order_by(Stock.product_id,Stock.location_id)).scalars().all()
+    return render_template('stock.html',stocks=rows)
+
+@app.get('/mobile')
+@login_required
+def mobile():
+    return render_template('mobile.html')
+
+@app.get('/lookup')
+@login_required
+def lookup():
+    from flask import g
+    q=request.args.get('q','').strip()[:120]
+    if not q:return redirect(url_for('mobile'))
+    product=g.db.scalar(select(Product).where((Product.sku==q)|(Product.barcode==q)))
+    loc=g.db.get(Location,int(q[4:])) if q.startswith('LOC:') and q[4:].isdigit() else g.db.scalar(select(Location).where(Location.code==q))
+    stocks=[]
+    if product:stocks=g.db.execute(select(Stock).where(Stock.product_id==product.id,Stock.qty>0)).scalars().all()
+    elif loc:stocks=g.db.execute(select(Stock).where(Stock.location_id==loc.id,Stock.qty>0)).scalars().all()
+    return render_template('lookup.html',q=q,product=product,loc=loc,stocks=stocks)
+
+@app.get('/label/<kind>/<int:oid>')
+@login_required
+def label(kind,oid):
+    from flask import g
+    if kind=='product':ob=g.db.get(Product,oid);value=ob.sku if ob else None
+    elif kind=='location':ob=g.db.get(Location,oid);value=f'LOC:{ob.id}' if ob else None
+    else:abort(404)
+    if not value:abort(404)
+    img=qrcode.make(value,image_factory=qrcode.image.svg.SvgPathImage,box_size=10,border=2)
+    output=io.BytesIO();img.save(output)
+    return Response(output.getvalue(),mimetype='image/svg+xml',headers={'Content-Disposition':f'inline; filename="{kind}_{oid}.svg"','Cache-Control':'private, no-store'})
+
+@app.route('/users',methods=['GET','POST'])
+@roles('admin')
+@form_or_error
+def users():
+    from flask import g
+    if request.method=='POST':
+        username=request.form.get('username','').strip();pw=request.form.get('password','');role=request.form.get('role','operator')
+        if not username or len(username)>80 or len(pw)<12 or role not in ('admin','manager','operator','viewer'):raise StockError('Používateľ: meno, heslo min. 12 znakov a platná rola.')
+        g.db.add(User(username=username,password_hash=generate_password_hash(pw),role=role))
+        g.db.commit();flash('Používateľ vytvorený.','success');return redirect(url_for('users'))
+    return render_template('users.html',users=g.db.execute(select(User).order_by(User.username)).scalars().all())
+
+@app.get('/audit')
+@roles('admin','manager')
+def audit():
+    from flask import g
+    rows=g.db.execute(select(Audit).order_by(Audit.id.desc()).limit(200)).scalars().all()
+    return render_template('audit.html',audit=rows)
+
+@app.get('/export/stock.csv')
+@login_required
+def export_stock():
+    from flask import g
+    import csv
+    s=io.StringIO();w=csv.writer(s,delimiter=';');w.writerow(['SKU','Produkt','Jednotka','Sklad','Pozícia','Šarža','Množstvo','Rezervované'])
+    for r in g.db.execute(select(Stock).where(Stock.qty>0)).scalars():
+        w.writerow([r.product.sku,r.product.name,r.product.unit,r.location.warehouse.code,r.location.code,r.lot,str(r.qty),str(r.reserved)])
+    return Response('\ufeff'+s.getvalue(),mimetype='text/csv; charset=utf-8',headers={'Content-Disposition':'attachment; filename="smartwms_zasoby.csv"'})
+
+@app.errorhandler(403)
+def err403(e):return render_template('error.html',message='Na túto operáciu nemáš oprávnenie.'),403
+@app.errorhandler(404)
+def err404(e):return render_template('error.html',message='Stránka sa nenašla.'),404
+@app.errorhandler(400)
+def err400(e):return render_template('error.html',message='Neplatná požiadavka alebo bezpečnostný token.'),400
+
+if __name__=='__main__':
+    app.run(debug=os.getenv('APP_ENV')!='production',port=int(os.getenv('PORT','8080')))
