@@ -1,0 +1,7 @@
+[
+  "tests/test_services.py::test_blocked_location",
+  "tests/test_services.py::test_inventory_records_adjustment",
+  "tests/test_services.py::test_negative_stock_rejected",
+  "tests/test_services.py::test_receipt_move_issue",
+  "tests/test_services.py::test_recommend_prefers_zone"
+]

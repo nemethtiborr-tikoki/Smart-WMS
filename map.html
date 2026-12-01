@@ -1,0 +1,53 @@
+{% extends 'base.html' %}
+{% block heading %}Editor mapy skladu{% endblock %}
+{% block subtitle %}SmartWMS v1.1 · Grafické regály, uličky a polohy skladových pozícií{% endblock %}
+{% block content %}
+<div class="panel">
+  <form method="get" class="inline"><label>Sklad
+    <select name="w" onchange="this.form.submit()">{% for w in warehouses %}<option value="{{w.id}}" {% if w.id==selected %}selected{% endif %}>{{w.code}} – {{w.name}}</option>{% endfor %}</select>
+  </label><button class="secondary">Zobraziť mapu</button></form>
+  {% if not warehouses %}<p>Najprv vytvor sklad v sekcii <a href="{{ url_for('locations') }}">Lokácie</a>.</p>{% else %}
+  <div class="legend"><span class="tag green">Voľná kapacita</span><span class="tag amber">Takmer obsadené</span><span class="tag red">Plné / blokované</span><span class="tag">Regál – modrý rám</span></div>
+  <div class="map-toolbar">
+    {% if can_edit %}<span>Režim úprav zapnutý – potiahni regál alebo skladovú pozíciu myšou.</span>{% else %}<span>Mapa iba na čítanie. Úpravy povoľuje rola administrátor/manažér.</span>{% endif %}
+    <span id="mapStatus" aria-live="polite">Uložené pozície sa načítavajú z databázy.</span>
+  </div>
+  <div id="visualMap" class="visual-map" data-can-edit="{{'1' if can_edit else '0'}}" data-move-url="{{url_for('map_move')}}" data-csrf="{{csrf}}">
+    {% for obj in objects %}
+      <div class="map-shape shape-{{obj.kind}} {% if can_edit %}draggable{% endif %}" data-kind="object" data-id="{{obj.id}}" data-x="{{obj.x}}" data-y="{{obj.y}}" data-w="{{obj.width}}" data-h="{{obj.height}}" style="left:{{obj.x}}%;top:{{obj.y}}%;width:{{obj.width}}%;height:{{obj.height}}%" tabindex="0" title="{{obj.code}} · {{obj.kind}}">
+        <strong>{{obj.code}}</strong><small>{{ {'rack':'REGÁL','aisle':'ULIČKA','work':'PRACOVISKO','wall':'STENA'}.get(obj.kind,'OBJEKT') }}</small>
+      </div>
+    {% endfor %}
+    {% for l in locations %}
+      {% set ratio=(occupied[l.id] / (l.capacity|float)) if l.capacity else 1 %}
+      <div class="map-node {% if l.blocked or ratio>=1 %}full{% elif ratio>=0.75 %}almost{% else %}free{% endif %} {% if can_edit %}draggable{% endif %}" data-kind="location" data-id="{{l.id}}" data-x="{{l.x}}" data-y="{{l.y}}" data-w="8" data-h="11" style="left:{{l.x}}%;top:{{l.y}}%;width:8%;height:11%" tabindex="0">
+        <strong>{{l.code}}</strong><small>{{l.zone}}</small><span>{{occupied[l.id]}}/{{l.capacity|int}} slotov</span>
+        <a href="{{url_for('lookup',q=l.code)}}" title="Zobraziť zásoby pozície {{l.code}}">Zásoby ↗</a>
+      </div>
+    {% endfor %}
+  </div>
+  <p class="muted">Mriežka: 1 % mapy. Polohy sa ukladajú po pustení myši. Pri presune regálu sa presunú aj označené skladové pozície, ktorých ľavý horný bod je vo vnútri regálu. Pozície môžeš presúvať aj samostatne. Mapa je schéma, nie geodetický plán; kapacita je počet skladových slotov.</p>
+</div>
+{% if can_edit and warehouses %}
+<div class="cols">
+  <section class="panel"><h2>Pridať prvok mapy</h2>
+    <form method="post" action="{{url_for('map_create_object')}}">
+      <input type="hidden" name="_csrf" value="{{csrf}}"><input type="hidden" name="warehouse_id" value="{{selected}}">
+      <label>Označenie<input name="code" required maxlength="80" placeholder="Napr. REG-A, ULICK-A"></label>
+      <label>Typ<select name="kind"><option value="rack">Regál</option><option value="aisle">Ulička</option><option value="work">Pracovisko</option><option value="wall">Stena / prekážka</option></select></label>
+      <div class="two"><label>Šírka (% mapy)<input type="number" name="width" min="2" max="80" value="16" required></label><label>Výška (% mapy)<input type="number" name="height" min="2" max="80" value="22" required></label></div>
+      <div class="two"><label>Začiatočné X<input type="number" name="x" min="0" max="98" value="5" required></label><label>Začiatočné Y<input type="number" name="y" min="0" max="98" value="5" required></label></div>
+      <button>Pridať na mapu</button>
+    </form>
+  </section>
+  <section class="panel"><h2>Objekty mapy</h2>
+    <div class="table-scroll"><table><thead><tr><th>Objekt</th><th>Typ</th><th>Poloha</th><th></th></tr></thead><tbody>
+      {% for obj in objects %}<tr><td>{{obj.code}}</td><td>{{obj.kind}}</td><td>{{obj.x}}, {{obj.y}}</td><td><form method="post" action="{{url_for('map_delete_object',oid=obj.id)}}" onsubmit="return confirm('Odstrániť grafický objekt? Skladové pozície a zásoby zostanú zachované.')"><input type="hidden" name="_csrf" value="{{csrf}}"><button class="mini secondary">Odstrániť</button></form></td></tr>{% else %}<tr><td colspan="4">Zatiaľ žiadne grafické objekty</td></tr>{% endfor %}
+    </tbody></table></div>
+    <p class="muted">Skladové pozície vytvoríš cez <a href="{{url_for('locations')}}">Lokácie</a>. Grafický regál predstavuje len umiestnenie; neovplyvňuje množstvá ani skladové pohyby.</p>
+  </section>
+</div>
+{% endif %}
+{% endif %}
+<script src="{{url_for('static',filename='map_editor.js')}}" defer></script>
+{% endblock %}
