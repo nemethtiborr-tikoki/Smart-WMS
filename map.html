@@ -1,6 +1,6 @@
 {% extends 'base.html' %}
 {% block heading %}Editor mapy skladu{% endblock %}
-{% block subtitle %}SmartWMS v1.1 · Grafické regály, uličky a polohy skladových pozícií{% endblock %}
+{% block subtitle %}SmartWMS v1.1.2 · Grafické regály, uličky a polohy skladových pozícií{% endblock %}
 {% block content %}
 <div class="panel">
   <form method="get" class="inline"><label>Sklad
@@ -28,6 +28,7 @@
   </div>
   <p class="muted">Mriežka: 1 % mapy. Polohy sa ukladajú po pustení myši. Pri presune regálu sa presunú aj označené skladové pozície, ktorých ľavý horný bod je vo vnútri regálu. Pozície môžeš presúvať aj samostatne. Mapa je schéma, nie geodetický plán; kapacita je počet skladových slotov.</p>
 </div>
+{% endif %}
 {% if can_edit and warehouses %}
 <div class="cols">
   <section class="panel"><h2>Pridať prvok mapy</h2>
@@ -47,7 +48,6 @@
     <p class="muted">Skladové pozície vytvoríš cez <a href="{{url_for('locations')}}">Lokácie</a>. Grafický regál predstavuje len umiestnenie; neovplyvňuje množstvá ani skladové pohyby.</p>
   </section>
 </div>
-{% endif %}
 {% endif %}
 <script src="{{url_for('static',filename='map_editor.js')}}" defer></script>
 {% endblock %}

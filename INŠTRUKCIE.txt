@@ -1,0 +1,8 @@
+SmartWMS v1.1.2 - oprava HTTP 500 mapy
+
+1. Otvor Github repozitar SmartWMS.
+2. Nahraď LEN templates/map.html súborom z tohto ZIP.
+3. V GitHub potvrď Commit changes.
+4. V Render skontroluj deploy commit a spusti Clear build cache & deploy.
+5. Na stránke mapy musí nadpis pod titulkom obsahovať v1.1.2.
+6. Databázy ani iné súbory nemeň.
