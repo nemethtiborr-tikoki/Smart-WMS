@@ -5,7 +5,7 @@ from flask import Flask, render_template, request, redirect, url_for, session, f
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
-from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, now
+from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, now
 from services import process, inventory, recommend, StockError, amount, safe_lot
 import qrcode
 import qrcode.image.svg
@@ -193,16 +193,92 @@ def toggle_location(lid):
     if not l:abort(404)
     l.blocked=not l.blocked;save_action('location.block',f'{lid}:{l.blocked}');return redirect(url_for('locations'))
 
+def map_geometry(x,y,w,h):
+    if not (0 <= x <= 98 and 0 <= y <= 98 and 2 <= w <= 80 and 2 <= h <= 80 and x+w <= 100 and y+h <= 100):
+        raise StockError('Objekt musí byť celý v mape (rozsah 0–100 %).')
+
 @app.get('/map')
 @login_required
 def warehouse_map():
     from flask import g
     wh=g.db.execute(select(Warehouse).order_by(Warehouse.id)).scalars().all()
     selected=request.args.get('w',type=int) or (wh[0].id if wh else 0)
-    locations=g.db.execute(select(Location).where(Location.warehouse_id==selected)).scalars().all()
-    stocks=g.db.execute(select(Stock).where(Stock.qty>0)).scalars().all()
+    if selected and not g.db.get(Warehouse,selected): abort(404)
+    locations=g.db.execute(select(Location).where(Location.warehouse_id==selected).order_by(Location.code)).scalars().all()
+    objects=g.db.execute(select(MapObject).where(MapObject.warehouse_id==selected).order_by(MapObject.id)).scalars().all()
+    stocks=g.db.execute(select(Stock).where(Stock.qty>0, Stock.location_id.in_([l.id for l in locations]))).scalars().all() if locations else []
     occupied={l.id:len([s for s in stocks if s.location_id==l.id]) for l in locations}
-    return render_template('map.html',warehouses=wh,selected=selected,locations=locations,occupied=occupied)
+    can_edit=g.user.role in ('admin','manager')
+    return render_template('map.html',warehouses=wh,selected=selected,locations=locations,objects=objects,occupied=occupied,can_edit=can_edit)
+
+@app.post('/map/objects')
+@roles('admin','manager')
+@form_or_error
+def map_create_object():
+    from flask import g
+    wid=getint('warehouse_id')
+    if not g.db.get(Warehouse,wid): abort(404)
+    code=request.form.get('code','').strip().upper()
+    kind=request.form.get('kind','')
+    if not code or len(code)>80: raise StockError('Zadaj označenie objektu (max. 80 znakov).')
+    if kind not in ('rack','aisle','work','wall'): raise StockError('Nepodporovaný typ objektu.')
+    w=int(request.form.get('width','16')); h=int(request.form.get('height','20'))
+    x=int(request.form.get('x','5')); y=int(request.form.get('y','5'))
+    map_geometry(x,y,w,h)
+    g.db.add(MapObject(warehouse_id=wid,code=code,kind=kind,x=x,y=y,width=w,height=h))
+    g.db.add(Audit(user_id=g.user.id,action='map.object.create',detail=f'{wid}:{code}:{kind}'))
+    g.db.commit()
+    flash('Objekt mapy pridaný. Môžeš ho presúvať myšou.','success')
+    return redirect(url_for('warehouse_map',w=wid))
+
+@app.post('/map/move')
+@roles('admin','manager')
+def map_move():
+    from flask import g
+    try:
+        kind=request.form.get('kind','')
+        obj_id=getint('id')
+        x=int(request.form.get('x','')); y=int(request.form.get('y',''))
+        if kind=='location':
+            target=g.db.get(Location,obj_id)
+            if target is None: abort(404)
+            map_geometry(x,y,8,11)
+            target.x=x; target.y=y
+        elif kind=='object':
+            target=g.db.get(MapObject,obj_id)
+            if target is None: abort(404)
+            map_geometry(x,y,target.width,target.height)
+            # Moving a rack also moves location markers located inside its old footprint.
+            if target.kind=='rack':
+                dx=x-target.x; dy=y-target.y
+                locs=g.db.execute(select(Location).where(Location.warehouse_id==target.warehouse_id).with_for_update()).scalars().all()
+                for loc in locs:
+                    if target.x <= loc.x < target.x+target.width and target.y <= loc.y < target.y+target.height:
+                        nx=loc.x+dx; ny=loc.y+dy
+                        map_geometry(nx,ny,8,11)
+                        loc.x=nx; loc.y=ny
+            target.x=x; target.y=y
+        else: raise StockError('Neplatný typ presúvaného prvku.')
+        g.db.add(Audit(user_id=g.user.id,action='map.move',detail=f'{kind}:{obj_id}:{x}:{y}'))
+        g.db.commit()
+        return jsonify(ok=True,x=x,y=y)
+    except (StockError,ValueError,IntegrityError) as exc:
+        g.db.rollback()
+        return jsonify(ok=False,error=str(exc)[:180]),400
+
+@app.post('/map/objects/<int:oid>/delete')
+@roles('admin','manager')
+@form_or_error
+def map_delete_object(oid):
+    from flask import g
+    obj=g.db.get(MapObject,oid)
+    if not obj: abort(404)
+    wid=obj.warehouse_id
+    g.db.delete(obj)
+    g.db.add(Audit(user_id=g.user.id,action='map.object.delete',detail=f'{wid}:{obj.code}'))
+    g.db.commit()
+    flash('Grafický objekt odstránený. Skladové zásoby a lokácie sa nemenili.','success')
+    return redirect(url_for('warehouse_map',w=wid))
 
 @app.route('/operations',methods=['GET','POST'])
 @roles('admin','manager','operator')

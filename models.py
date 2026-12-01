@@ -36,6 +36,19 @@ class Location(Base):
     warehouse=relationship('Warehouse')
     __table_args__=(UniqueConstraint('warehouse_id','code'),)
 
+class MapObject(Base):
+    """Independent visual objects. No schema change to existing warehouse/location tables."""
+    __tablename__='map_objects'
+    id=Column(Integer,primary_key=True)
+    warehouse_id=Column(Integer,ForeignKey('warehouses.id'),nullable=False)
+    code=Column(String(80),nullable=False)
+    kind=Column(String(20),nullable=False,default='rack')
+    x=Column(Integer,nullable=False,default=5)
+    y=Column(Integer,nullable=False,default=5)
+    width=Column(Integer,nullable=False,default=16)
+    height=Column(Integer,nullable=False,default=22)
+    __table_args__=(UniqueConstraint('warehouse_id','code'),)
+
 class Product(Base):
     __tablename__='products'
     id=Column(Integer,primary_key=True)

@@ -1,4 +1,4 @@
-# SmartWMS v1.0 – samostatný univerzálny WMS
+# SmartWMS v1.1 – samostatný univerzálny WMS
 
 **Stav:** prvá funkčná implementácia (MVP), nie produkčne certifikovaný systém. Projekt je kompletne oddelený od Filament Skladu. **Nikdy neprepisuj pôvodný repozitár Filament Sklad ani jeho databázu.**
 
@@ -57,14 +57,14 @@ Testy overujú príjem, presun, výdaj, odmietnutie záporných zásob, inventú
 3. **Príjem:** na kartu a pozíciu zadaj počet a nepovinnú šaržu; systém vytvorí pohyb a zásobu.
 4. **Presun:** vyber presnú šaržu a zdroj/cieľ; výdaj väčšieho množstva než dostupná zásoba systém odmietne.
 5. **Inteligentné zaskladnenie:** výber produktu zobrazí odporúčané pozície podľa voľnej kapacity, rovnakého produktu a preferovanej zóny. Skóre nezohľadňuje objem, nosnosť ani skutočnú vzdialenosť.
-6. **Mapa:** pozícia má súradnice 0–99; mapa je interaktívna, ale zatiaľ nemá drag-and-drop editor. Kliknutie otvorí zásoby pozície.
+6. **Mapa:** pozícia má súradnice 0–99; mapa obsahuje drag-and-drop editor. Kliknutie otvorí zásoby pozície.
 7. **Úlohy:** vytvor plánovanú operáciu a po fyzickom vykonaní ju potvrď. **Samotné vytvorenie úlohy ešte nemení zásobu.**
 8. **Inventúra:** zaúčtovanie skutočného množstva vytvorí opravný pohyb a nemenný inventúrny záznam.
 9. **QR skener:** skenuje SKU alebo QR pozície (kód `LOC:id`), používa HTTPS a BarcodeDetector; ak nie je dostupný, použi ručný vstup alebo externý skener.
 
 ## Dôležité limity v1.0
 
-- Mapa skladu je 2D pozičná schéma, **nie grafický editor s presúvaním regálov**. Slotová kapacita nepredstavuje kilogramy/m³.
+- Mapa skladu je 2D pozičná schéma s presúvaním regálov a pozícií. Slotová kapacita nepredstavuje kilogramy/m³.
 - Smart Putaway je deterministická heuristika; **zatiaľ nemá automatické skladové príkazy podľa trasy, ABC, kapacitných rozmerov alebo výber lokácie na základe rozmerov balenia**.
 - Výrobné zákazky, multipicking, automatické nákupné objednávky, rezervácie, detailné schvaľovania, reporty výkonu, externé API a napojenia na ERP **sú plánované rozšírenia**, nie hotové súčasti v1.0.
 - Databázové tabuľky sa pri prvom spustení vytvoria cez SQLAlchemy `create_all`; zmeny schémy v ďalších verziách sa musia realizovať verzovanými migráciami (Alembic) pred upgradem.
@@ -78,3 +78,5 @@ Testy overujú príjem, presun, výdaj, odmietnutie záporných zásob, inventú
 - **v1.3**: riadené vychystávanie, rezervácie a multipicking.
 - **v1.4**: výrobné zákazky, kusovníky, príjem hotových výrobkov.
 - **v2.0**: inteligentná optimalizácia trás, ABC analýza, automatické nákupy, API/integrácie, pravidlové workflow a hlbšia analytika.
+
+Aktualizácia v1.1: pozri `README_MAP_EDITOR.md`.
