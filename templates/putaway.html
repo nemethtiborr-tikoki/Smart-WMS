@@ -1,19 +1,22 @@
 {% extends 'base.html' %}
 {% block heading %}Inteligentné zaskladňovanie{% endblock %}
-{% block subtitle %}Odporúčanie pozície podľa slotovej kapacity, zóny, šarže a regálu{% endblock %}
+{% block subtitle %}Odporúčanie pozície podľa výšky palety, rozmerov miesta, slotov, zóny a regálu{% endblock %}
 {% block content %}
 <section class="panel"><h2>Vyhľadať vhodné pozície</h2>
 <form method="get" class="cols">
 <label>Produkt<select name="p" required><option value="">Vyber skladovú kartu</option>{% for product in products %}<option value="{{product.id}}" {% if pid==product.id %}selected{% endif %}>{{product.sku}} – {{product.name}}</option>{% endfor %}</select></label>
 <label>Sklad<select name="w"><option value="">Všetky sklady</option>{% for wh in warehouses %}<option value="{{wh.id}}" {% if warehouse_id==wh.id %}selected{% endif %}>{{wh.code}} – {{wh.name}}</option>{% endfor %}</select></label>
 <label>Množstvo (v jednotke produktu)<input type="number" name="qty" min="0.001" step="0.001" required value="{{qty}}"></label>
+<label>Výška naloženej palety (cm)<input type="number" name="pallet_height_cm" min="0.1" max="1000" step="0.1" value="{{pallet_height_cm}}" required placeholder="Napr. 150"></label>
+<label>Šírka palety (cm)<input type="number" name="pallet_width_cm" min="0.1" max="1000" step="0.1" value="{{pallet_width_cm}}" required></label>
+<label>Hĺbka palety (cm)<input type="number" name="pallet_depth_cm" min="0.1" max="1000" step="0.1" value="{{pallet_depth_cm}}" required></label>
 <label>Šarža / LOT<input name="lot" value="{{lot}}" maxlength="100"></label>
 <div><button type="submit">Vyhodnotiť pozície</button></div>
-</form><p class="muted">Kapacita je počet jedinečných kombinácií skladová karta + šarža (slotov), nie hmotnosť ani rozmery. Množstvo sa zapisuje až pri vykonaní skladovej úlohy.</p>
+</form><p class="muted">Slotová kapacita ostáva nezávislá od rozmerov. Pozície bez zadanej maximálnej výšky sa pri paletovom zaskladňovaní neponúkajú. Množstvo sa zapisuje až pri vykonaní skladovej úlohy.</p>
 {% if me.role in ['admin','manager'] %}<a href="{{url_for('putaway_rules')}}">Nastaviť pravidlá zaskladňovania</a>{% endif %}</section>
 {% if pid %}<section class="panel"><h2>Odporúčané pozície</h2>
-{% if results %}<div class="table-scroll"><table><tr><th>Skóre</th><th>Sklad</th><th>Pozícia</th><th>Zóna</th><th>Obsadené / kapacita</th><th>Poschodie</th><th>Dôvod</th><th>Akcia</th></tr>
-{% for r in results %}<tr><td><strong>{{r.score}}/100</strong></td><td>{{r.location.warehouse.code}}</td><td><strong>{{r.location.code}}</strong></td><td>{{r.location.zone}}</td><td>{{r.occupied_slots}} / {{fmt(r.location.capacity)}}</td><td>{{r.rack_level or '–'}}</td><td>{{r.reason}}</td><td>
-<form method="post"><input type="hidden" name="_csrf" value="{{csrf}}"><input type="hidden" name="action" value="create_task"><input type="hidden" name="product_id" value="{{pid}}"><input type="hidden" name="dest_id" value="{{r.location.id}}"><input type="hidden" name="warehouse_id" value="{{warehouse_id or ''}}"><input type="hidden" name="qty" value="{{qty}}"><input type="hidden" name="lot" value="{{lot}}"><input type="hidden" name="reference" value="PUTAWAY"><button class="mini">Vytvoriť úlohu</button></form></td></tr>{% endfor %}
+{% if results %}<div class="table-scroll"><table><tr><th>Skóre</th><th>Sklad</th><th>Pozícia</th><th>Zóna</th><th>Obsadené / kapacita</th><th>Poschodie</th><th>Rozmer pozície Š×H×V (cm)</th><th>Dôvod</th><th>Akcia</th></tr>
+{% for r in results %}<tr><td><strong>{{r.score}}/100</strong></td><td>{{r.location.warehouse.code}}</td><td><strong>{{r.location.code}}</strong></td><td>{{r.location.zone}}</td><td>{{r.occupied_slots}} / {{fmt(r.location.capacity)}}</td><td>{{r.rack_level if r.rack_level is not none else '0 / bez regálu'}}</td><td>{% if r.dimensions %}{{r.dimensions.width_cm}} × {{r.dimensions.depth_cm}} × {{r.dimensions.max_height_cm}}{% else %}Nezadané{% endif %}</td><td>{{r.reason}}</td><td>
+<form method="post"><input type="hidden" name="_csrf" value="{{csrf}}"><input type="hidden" name="action" value="create_task"><input type="hidden" name="product_id" value="{{pid}}"><input type="hidden" name="dest_id" value="{{r.location.id}}"><input type="hidden" name="warehouse_id" value="{{warehouse_id or ''}}"><input type="hidden" name="qty" value="{{qty}}"><input type="hidden" name="pallet_height_cm" value="{{pallet_height_cm}}"><input type="hidden" name="pallet_width_cm" value="{{pallet_width_cm}}"><input type="hidden" name="pallet_depth_cm" value="{{pallet_depth_cm}}"><input type="hidden" name="lot" value="{{lot}}"><input type="hidden" name="reference" value="PUTAWAY"><button class="mini">Vytvoriť úlohu</button></form></td></tr>{% endfor %}
 </table></div>{% else %}<p>Pre zadaný produkt nie je dostupná vhodná pozícia. Skontroluj blokované pozície, pravidlá a kapacitu.</p>{% endif %}</section>{% endif %}
 {% endblock %}

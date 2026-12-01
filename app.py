@@ -1,15 +1,17 @@
-import os, secrets, io
+import os, secrets, io, base64
 from functools import wraps
 from decimal import Decimal
 from flask import Flask, render_template, request, redirect, url_for, session, flash, abort, Response, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
-from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, RackLayout, RackSlot, PutawayRule, now
-from services import process, inventory, recommend, recommend_detailed, StockError, amount, safe_lot
+from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, RackLayout, RackSlot, PutawayRule, LocationDimensions, TaskPallet, now
+from services import process, inventory, recommend, recommend_detailed, StockError, amount, safe_lot, pallet_dimension, location_fits_pallet
 from occupancy import warehouse_occupancy, location_utilization
 import qrcode
 import qrcode.image.svg
+from reportlab.graphics.barcode import createBarcodeDrawing
+from reportlab.graphics import renderSVG
 
 app=Flask(__name__)
 app.config['SECRET_KEY']=os.getenv('SECRET_KEY') or (secrets.token_urlsafe(32) if os.getenv('APP_ENV')!='production' else None)
@@ -178,13 +180,18 @@ def locations():
             x,y=int(request.form.get('x','0')),int(request.form.get('y','0'))
             if x<0 or y<0 or x>99 or y>99:raise StockError('Súradnice mapy musia byť 0–99.')
             l=Location(warehouse_id=getint('warehouse_id'),code=code[:80],zone=request.form.get('zone','Všeobecná')[:80],capacity=amount(request.form.get('capacity','20')),x=x,y=y,width=1,height=1)
-            g.db.add(l)
+            g.db.add(l);g.db.flush()
+            width=pallet_dimension(request.form.get('pallet_width_cm','80'),'Šírka pozície')
+            depth=pallet_dimension(request.form.get('pallet_depth_cm','120'),'Hĺbka pozície')
+            h_raw=request.form.get('max_height_cm','').strip()
+            h=pallet_dimension(h_raw,'Max. výška pozície') if h_raw else None
+            g.db.add(LocationDimensions(location_id=l.id,width_cm=width,depth_cm=depth,max_height_cm=h))
         g.db.commit();flash('Záznam vytvorený.','success');return redirect(url_for('locations'))
     wh=g.db.execute(select(Warehouse).order_by(Warehouse.code)).scalars().all()
     ls=g.db.execute(select(Location).order_by(Location.code)).scalars().all()
     stocks=g.db.execute(select(Stock).where(Stock.qty>0)).scalars().all()
     occupied={l.id:len([s for s in stocks if s.location_id==l.id]) for l in ls}
-    return render_template('locations.html',warehouses=wh,locations=ls,occupied=occupied)
+    return render_template('locations.html',warehouses=wh,locations=ls,occupied=occupied,dimensions={d.location_id:d for d in g.db.scalars(select(LocationDimensions)).all()},floors={r.location_id:r.level for r in g.db.scalars(select(RackSlot)).all()})
 
 @app.route('/warehouses/<int:wid>/edit', methods=['GET', 'POST'])
 @roles('admin','manager')
@@ -242,12 +249,20 @@ def edit_location(lid):
         loc.x = x
         loc.y = y
         loc.blocked = request.form.get('blocked') == 'on'
+        d=g.db.get(LocationDimensions,loc.id)
+        if d is None:
+            d=LocationDimensions(location_id=loc.id)
+            g.db.add(d)
+        d.width_cm=pallet_dimension(request.form.get('pallet_width_cm','80'),'Šírka pozície')
+        d.depth_cm=pallet_dimension(request.form.get('pallet_depth_cm','120'),'Hĺbka pozície')
+        h_text=request.form.get('max_height_cm','').strip()
+        d.max_height_cm=pallet_dimension(h_text,'Max. výška pozície') if h_text else None
         g.db.add(Audit(user_id=g.user.id, action='location.edit', detail=f'id={lid}; pred={old}; po={code} / {zone} / {capacity} / {x},{y} / blocked={loc.blocked}'))
         g.db.commit()
         flash('Skladová pozícia bola upravená.', 'success')
         return redirect(url_for('warehouse_map', w=loc.warehouse_id) if request.form.get('return_to') == 'map' else url_for('locations'))
     occupied = g.db.scalar(select(func.count(Stock.id)).where(Stock.location_id == loc.id, Stock.qty > 0)) or 0
-    return render_template('edit_location.html', loc=loc, occupied=occupied, return_to=request.args.get('return_to', 'locations'))
+    return render_template('edit_location.html', loc=loc, occupied=occupied, dims=g.db.get(LocationDimensions,loc.id), return_to=request.args.get('return_to', 'locations'))
 
 @app.post('/locations/<int:lid>/toggle')
 @roles('admin','manager')
@@ -408,8 +423,9 @@ def rack_detail(rid):
     for st in stocks:stock_by_location.setdefault(st.location_id,[]).append(st)
     utilization, utilization_summary = warehouse_occupancy([slot.location for slot in slots], {loc_id:len(items) for loc_id,items in stock_by_location.items()})
     levels=layout.levels if layout else max([s.level for s in slots],default=1)
+    include_ground=any(x.level==0 for x in slots)
     bays=layout.bays if layout else max([s.bay for s in slots],default=1)
-    return render_template('rack_detail.html',rack=rack,layout=layout,levels=levels,bays=bays,slots=slotmap,unassigned=unassigned,stock_by_location=stock_by_location,utilization=utilization,utilization_summary=utilization_summary,can_edit=g.user.role in ('admin','manager'))
+    return render_template('rack_detail.html',rack=rack,layout=layout,levels=levels,bays=bays,slots=slotmap,unassigned=unassigned,stock_by_location=stock_by_location,utilization=utilization,utilization_summary=utilization_summary,dimensions={d.location_id:d for d in g.db.scalars(select(LocationDimensions)).all()},can_edit=g.user.role in ('admin','manager'),include_ground=include_ground)
 
 @app.post('/racks/<int:rid>/configure')
 @roles('admin','manager')
@@ -442,7 +458,7 @@ def rack_generate(rid):
     occupied={(s.level,s.bay) for s in slots}
     existing_codes=set(g.db.execute(select(Location.code).where(Location.warehouse_id==rack.warehouse_id)).scalars().all())
     pending=[]
-    for level in range(1,layout.levels+1):
+    for level in range(0 if request.form.get("include_ground") == "on" else 1,layout.levels+1):
         for bay in range(1,layout.bays+1):
             if (level,bay) in occupied:continue
             code=f'{rack.code}-{level:02d}-{bay:02d}'
@@ -452,10 +468,15 @@ def rack_generate(rid):
     zone=request.form.get('zone','Všeobecná').strip()[:80] or 'Všeobecná'
     capacity=amount(request.form.get('capacity','1'),False)
     if capacity<1 or capacity!=capacity.to_integral_value():raise StockError('Kapacita musí byť kladný celý počet slotov.')
+    width=pallet_dimension(request.form.get('pallet_width_cm','80'),'Šírka pozície')
+    depth=pallet_dimension(request.form.get('pallet_depth_cm','120'),'Hĺbka pozície')
+    htext=request.form.get('max_height_cm','').strip()
+    mh=pallet_dimension(htext,'Max. výška pozície') if htext else None
     for level,bay,code in pending:
         x,y=rack_slot_coordinates(rack,level,bay,layout.levels,layout.bays)
         loc=Location(warehouse_id=rack.warehouse_id,code=code,zone=zone,capacity=capacity,x=x,y=y,width=1,height=1)
         g.db.add(loc);g.db.flush()
+        g.db.add(LocationDimensions(location_id=loc.id,width_cm=width,depth_cm=depth,max_height_cm=mh))
         g.db.add(RackSlot(rack_id=rid,location_id=loc.id,level=level,bay=bay))
     g.db.add(Audit(user_id=g.user.id,action='rack.generate',detail=f'rack={rid}; count={len(pending)}'))
     g.db.commit();flash(f'Vytvorených {len(pending)} nových pozícií.','success')
@@ -469,7 +490,7 @@ def rack_assign(rid):
     rack=g.db.get(MapObject,rid);layout=g.db.get(RackLayout,rid)
     if rack is None or rack.kind!='rack' or layout is None:raise StockError('Najprv nastav rozloženie regálu.')
     lid=getint('location_id');level=getint('level');bay=getint('bay')
-    if not(1<=level<=layout.levels and 1<=bay<=layout.bays):raise StockError('Poschodie alebo pozícia je mimo regálu.')
+    if not(0<=level<=layout.levels and 1<=bay<=layout.bays):raise StockError('Poschodie alebo pozícia je mimo regálu.')
     loc=g.db.get(Location,lid)
     if loc is None or loc.warehouse_id!=rack.warehouse_id:raise StockError('Pozícia musí patriť k rovnakému skladu.')
     if g.db.scalar(select(RackSlot.id).where(RackSlot.location_id==lid)) is not None:raise StockError('Pozícia už je priradená k regálu. Najprv ju odpoj.')
@@ -490,7 +511,7 @@ def edit_rack_slot(rid,lid):
     slot=g.db.scalar(select(RackSlot).where(RackSlot.rack_id==rid,RackSlot.location_id==lid).with_for_update())
     if rack is None or rack.kind!='rack' or layout is None or slot is None:abort(404)
     level=getint('level');bay=getint('bay')
-    if not (1<=level<=layout.levels and 1<=bay<=layout.bays):raise StockError('Pozícia je mimo rozloženia regálu.')
+    if not (0<=level<=layout.levels and 1<=bay<=layout.bays):raise StockError('Pozícia je mimo rozloženia regálu.')
     duplicate=g.db.scalar(select(RackSlot.id).where(RackSlot.rack_id==rid,RackSlot.level==level,RackSlot.bay==bay,RackSlot.id!=slot.id))
     if duplicate is not None:raise StockError('Cieľové miesto je už obsadené.')
     loc=g.db.get(Location,lid)
@@ -542,11 +563,16 @@ def putaway():
         wh=getint('warehouse_id',False)
         # Re-evaluate the exact chosen location. Recommendation is advisory;
         # completion will apply definitive capacity validation under locks.
-        choices=recommend_detailed(g.db,pid,lot=lot,warehouse_id=wh,qty=qty)
+        pallet_h=pallet_dimension(request.form.get('pallet_height_cm',''),'Výška palety')
+        pallet_w=pallet_dimension(request.form.get('pallet_width_cm','80'),'Šírka palety')
+        pallet_d=pallet_dimension(request.form.get('pallet_depth_cm','120'),'Hĺbka palety')
+        choices=recommend_detailed(g.db,pid,lot=lot,warehouse_id=wh,qty=qty,pallet_height_cm=pallet_h,pallet_width_cm=pallet_w,pallet_depth_cm=pallet_d)
         if dest_id not in {x['location'].id for x in choices}:
             raise StockError('Zvolená pozícia už nie je vhodná. Obnov odporúčania.')
-        g.db.add(Task(kind='receipt',product_id=pid,dest_id=dest_id,qty=qty,
-                      lot=lot,reference=(request.form.get('reference') or '')[:100]))
+        task=Task(kind='receipt',product_id=pid,dest_id=dest_id,qty=qty,
+                  lot=lot,reference=(request.form.get('reference') or '')[:100])
+        g.db.add(task);g.db.flush()
+        g.db.add(TaskPallet(task_id=task.id,width_cm=pallet_w,depth_cm=pallet_d,height_cm=pallet_h))
         g.db.add(Audit(user_id=g.user.id,action='putaway.task',detail=f'produkt={pid}, pozicia={dest_id}, mnozstvo={qty}'))
         g.db.commit()
         flash('Zaskladňovacia úloha vytvorená. Zásoba sa zvýši až po vykonaní úlohy.','success')
@@ -557,9 +583,12 @@ def putaway():
     wh=request.args.get('w',type=int)
     lot=safe_lot(request.args.get('lot',''))
     qty=request.args.get('qty','1')
-    results=recommend_detailed(g.db,pid,lot=lot,warehouse_id=wh,qty=qty)[:30] if pid else []
+    height_text=request.args.get('pallet_height_cm','').strip()
+    width_text=request.args.get('pallet_width_cm','80').strip()
+    depth_text=request.args.get('pallet_depth_cm','120').strip()
+    results=recommend_detailed(g.db,pid,lot=lot,warehouse_id=wh,qty=qty,pallet_height_cm=height_text,pallet_width_cm=width_text,pallet_depth_cm=depth_text)[:30] if pid and height_text else []
     return render_template('putaway.html',products=ps,warehouses=warehouses,pid=pid,
-                           warehouse_id=wh,lot=lot,qty=qty,results=results)
+                           warehouse_id=wh,lot=lot,qty=qty,results=results,pallet_height_cm=height_text,pallet_width_cm=width_text,pallet_depth_cm=depth_text)
 
 @app.route('/putaway/rules',methods=['GET','POST'])
 @roles('admin','manager')
@@ -614,7 +643,17 @@ def tasks():
         if kind not in ('receipt','issue','transfer'):raise StockError('Neplatný typ úlohy.')
         p=getint('product_id');src=getint('source_id',False);dst=getint('dest_id',False)
         if kind=='receipt' and not dst or kind=='issue' and not src or kind=='transfer' and (not src or not dst or src==dst):raise StockError('Doplň správne pozície.')
-        g.db.add(Task(kind=kind,product_id=p,source_id=src,dest_id=dst,qty=amount(request.form.get('qty','')),lot=safe_lot(request.form.get('lot','')),reference=request.form.get('reference','')[:100]))
+        pallet=None
+        if kind=='receipt':
+            ph=pallet_dimension(request.form.get('pallet_height_cm',''),'Výška palety')
+            pw=pallet_dimension(request.form.get('pallet_width_cm','80'),'Šírka palety')
+            pd=pallet_dimension(request.form.get('pallet_depth_cm','120'),'Hĺbka palety')
+            if not location_fits_pallet(g.db,dst,height_cm=ph,width_cm=pw,depth_cm=pd):
+                raise StockError('Paleta sa do cieľovej pozície nezmestí alebo chýba nastavená maximálna výška.')
+            pallet=(pw,pd,ph)
+        task=Task(kind=kind,product_id=p,source_id=src,dest_id=dst,qty=amount(request.form.get('qty','')),lot=safe_lot(request.form.get('lot','')),reference=request.form.get('reference','')[:100])
+        g.db.add(task);g.db.flush()
+        if pallet:g.db.add(TaskPallet(task_id=task.id,width_cm=pallet[0],depth_cm=pallet[1],height_cm=pallet[2]))
         g.db.commit();flash('Úloha vytvorená.','success');return redirect(url_for('tasks'))
     rows=g.db.execute(select(Task).order_by(Task.id.desc()).limit(100)).scalars().all()
     ps=g.db.execute(select(Product).where(Product.active==True).order_by(Product.name)).scalars().all()
@@ -629,7 +668,11 @@ def complete_task(tid):
     task=g.db.execute(select(Task).where(Task.id==tid).with_for_update()).scalar_one_or_none()
     if not task:abort(404)
     if task.status!='open':raise StockError('Úloha už bola spracovaná.')
-    process(g.db,task.kind,task.product_id,task.qty,g.user.id,task.source_id,task.dest_id,task.lot,task.reference,note=f'Úloha #{tid}')
+    pallet=g.db.get(TaskPallet,tid)
+    if pallet and task.dest_id is not None:
+        if not location_fits_pallet(g.db,task.dest_id,height_cm=pallet.height_cm,width_cm=pallet.width_cm,depth_cm=pallet.depth_cm):
+            raise StockError('Rozmery palety už nezodpovedajú cieľovej pozícii. Uprav rozmery pozície alebo zruš úlohu a zvoľ inú.')
+    process(g.db,task.kind,task.product_id,task.qty,g.user.id,task.source_id,task.dest_id,task.lot,task.reference,note=f'Úloha #{tid}' + (f'; paleta {pallet.width_cm}x{pallet.depth_cm}x{pallet.height_cm} cm' if pallet else ''))
     task.status='done';task.completed_at=now();task.assigned_id=g.user.id
     g.db.commit();flash('Úloha vykonaná a zaúčtovaná.','success');return redirect(url_for('tasks'))
 
@@ -678,6 +721,36 @@ def label(kind,oid):
     img=qrcode.make(value,image_factory=qrcode.image.svg.SvgPathImage,box_size=10,border=2)
     output=io.BytesIO();img.save(output)
     return Response(output.getvalue(),mimetype='image/svg+xml',headers={'Content-Disposition':f'inline; filename="{kind}_{oid}.svg"','Cache-Control':'private, no-store'})
+
+FLOOR_COLORS={0:('#ffffff','#121212','Biela'),1:('#ffe15a','#121212','Žltá'),2:('#e34a4a','#ffffff','Červená'),3:('#39a66d','#ffffff','Zelená'),4:('#347bdb','#ffffff','Modrá'),5:('#ee8bc9','#121212','Ružová')}
+
+def location_floor(db, loc_id):
+    slot=db.scalar(select(RackSlot).where(RackSlot.location_id==loc_id))
+    return slot.level if slot else 0
+
+def barcode_svg(value):
+    drawing=createBarcodeDrawing('Code128',value=value,barHeight=38,barWidth=1.15,humanReadable=False)
+    return renderSVG.drawToString(drawing).encode('utf-8')
+
+@app.get('/locations/<int:lid>/barcode.svg')
+@login_required
+def location_barcode(lid):
+    from flask import g
+    if not g.db.get(Location,lid):abort(404)
+    svg=barcode_svg(f'LOC:{lid}')
+    return Response(svg,mimetype='image/svg+xml',headers={'Cache-Control':'private, no-store'})
+
+@app.get('/locations/<int:lid>/label')
+@login_required
+def location_print_label(lid):
+    from flask import g
+    loc=g.db.get(Location,lid)
+    if not loc:abort(404)
+    level=location_floor(g.db,lid)
+    bg,fg,cname=FLOOR_COLORS.get(level,('#d1d5db','#121212','Sivá'))
+    svg=barcode_svg(f'LOC:{lid}')
+    barcode_uri='data:image/svg+xml;base64,'+base64.b64encode(svg).decode('ascii')
+    return render_template('location_label.html',loc=loc,level=level,bg=bg,fg=fg,color_name=cname,barcode_uri=barcode_uri,barcode_value=f'LOC:{lid}',dims=g.db.get(LocationDimensions,lid))
 
 @app.route('/users',methods=['GET','POST'])
 @roles('admin')

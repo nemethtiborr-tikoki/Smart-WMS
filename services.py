@@ -1,7 +1,7 @@
 """Atomic stock ledger. Quantities use the product's own unit; slot capacity is number of distinct SKU/lot rows."""
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import select, func
-from models import Stock, Movement, Location, Product, Audit, Count, PutawayRule, RackSlot, RackLayout
+from models import Stock, Movement, Location, Product, Audit, Count, PutawayRule, RackSlot, RackLayout, LocationDimensions
 
 class StockError(ValueError): pass
 
@@ -73,13 +73,34 @@ def inventory(db,pid,lid,lot,actual,user_id):
     db.add(Audit(user_id=user_id,action='inventory',detail=f'p={pid}, loc={lid}, {old} -> {actual}'))
     return row
 
-def recommend_detailed(db, pid, *, lot='', warehouse_id=None, qty='1'):
+def pallet_dimension(value, field='Rozmer'):
+    try:
+        val=Decimal(str(value).strip().replace(',','.'))
+    except (InvalidOperation,TypeError):
+        raise StockError(f'{field}: zadaj platné číslo v cm.')
+    if not val.is_finite() or not (Decimal('0') < val <= Decimal('1000')) or val.as_tuple().exponent < -1:
+        raise StockError(f'{field}: zadaj hodnotu 0,1 až 1000 cm (max. 1 desatinné miesto).')
+    return val
+
+def location_fits_pallet(db, location_id, *, height_cm, width_cm=80, depth_cm=120):
+    dimensions=db.get(LocationDimensions, location_id)
+    # Unknown physical size must never be treated as compatible.
+    return bool(dimensions and dimensions.max_height_cm is not None
+                and Decimal(dimensions.width_cm)>=Decimal(width_cm)
+                and Decimal(dimensions.depth_cm)>=Decimal(depth_cm)
+                and Decimal(dimensions.max_height_cm)>=Decimal(height_cm))
+
+def recommend_detailed(db, pid, *, lot='', warehouse_id=None, qty='1', pallet_height_cm=None, pallet_width_cm=80, pallet_depth_cm=120):
     """Rank feasible storage slots. Capacity is DISTINCT SKU/lot slots, not kg or pieces.
 
     This is guidance only: final putaway is revalidated by process() under row locks.
     Score is a deterministic heuristic, not routing or physical volume optimization.
     """
     amount(qty)
+    if pallet_height_cm is not None:
+        pallet_height_cm=pallet_dimension(pallet_height_cm,'Výška palety')
+        pallet_width_cm=pallet_dimension(pallet_width_cm,'Šírka palety')
+        pallet_depth_cm=pallet_dimension(pallet_depth_cm,'Hĺbka palety')
     product=db.get(Product,int(pid))
     if not product or not product.active: return []
     lot=safe_lot(lot)
@@ -96,6 +117,8 @@ def recommend_detailed(db, pid, *, lot='', warehouse_id=None, qty='1'):
     slot_by_loc={s.location_id:s for s in slots}
     results=[]
     for loc in locs:
+        if pallet_height_cm is not None and not location_fits_pallet(db,loc.id,height_cm=pallet_height_cm,width_cm=pallet_width_cm,depth_cm=pallet_depth_cm):
+            continue
         rows=by_location.get(loc.id,[])
         occupied=len(rows)
         exact=any(r.product_id==product.id and r.lot==lot for r in rows)
@@ -123,11 +146,19 @@ def recommend_detailed(db, pid, *, lot='', warehouse_id=None, qty='1'):
         if zone_match:reasons.append('Preferovaná zóna')
         if rule:reasons.append('Pravidlo zóny')
         if slot:reasons.append(f'Regál: poschodie {slot.level}, miesto {slot.bay}')
+        if pallet_height_cm is not None:
+            dims=db.get(LocationDimensions,loc.id)
+            spare=Decimal(dims.max_height_cm)-pallet_height_cm
+            reasons.append(f'Výška palety {pallet_height_cm} cm; rezerva {spare} cm')
+            # Closer fit is a mild preference, while existing zone/SKU rules dominate.
+            score+=max(0, 10-min(10,int(spare/Decimal('20'))))
+            score=max(0,min(100,score))
         if not reasons:reasons.append('Voľný skladový slot')
         results.append({'score':score,'location':loc,'reason':'; '.join(reasons),
                         'free_slots':remaining,'occupied_slots':occupied,'exact_lot':exact,
                         'rack_level':slot.level if slot else None,
-                        'rack_bay':slot.bay if slot else None})
+                        'rack_bay':slot.bay if slot else None,
+                        'dimensions':db.get(LocationDimensions,loc.id)})
     return sorted(results,key=lambda r:(-r['score'],r['location'].warehouse.code,r['location'].code))
 
 def recommend(db,pid):

@@ -1,3 +1,8 @@
+# SmartWMS v1.3.1
+- Fyzické rozmery paletových pozícií a kontrola výšky pri inteligentnom zaskladnení.
+- Farebné tlačové štítky Code128 podľa poschodia 0–5.
+- Aditívne tabuľky bez zmeny histórie.
+
 ## 1.3.0 – 2026-12-01
 - Farebná obsadenosť na mape a pohľade na regál; päť jasných stavov a percentuálne indikátory.
 - Jednotný výpočet a súhrny pozícií; bez databázovej migrácie.

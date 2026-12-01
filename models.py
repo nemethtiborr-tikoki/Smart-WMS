@@ -84,6 +84,23 @@ class PutawayRule(Base):
     warehouse=relationship('Warehouse')
     __table_args__=(UniqueConstraint('warehouse_id','zone',name='uq_putaway_rule_warehouse_zone'),)
 
+class LocationDimensions(Base):
+    """Pallet envelope in cm, separate table so old stock/location rows are not changed."""
+    __tablename__='location_dimensions'
+    location_id=Column(Integer,ForeignKey('locations.id'),primary_key=True)
+    width_cm=Column(Numeric(8,1),nullable=False,default=80)
+    depth_cm=Column(Numeric(8,1),nullable=False,default=120)
+    max_height_cm=Column(Numeric(8,1),nullable=True)
+    location=relationship('Location')
+
+class TaskPallet(Base):
+    """Entered pallet size recorded for smart putaway receipt tasks."""
+    __tablename__='task_pallets'
+    task_id=Column(Integer,ForeignKey('tasks.id'),primary_key=True)
+    width_cm=Column(Numeric(8,1),nullable=False)
+    depth_cm=Column(Numeric(8,1),nullable=False)
+    height_cm=Column(Numeric(8,1),nullable=False)
+
 class Product(Base):
     __tablename__='products'
     id=Column(Integer,primary_key=True)

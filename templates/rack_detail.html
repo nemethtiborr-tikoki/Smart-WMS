@@ -1,6 +1,6 @@
 {% extends 'base.html' %}
 {% block heading %}Regál {{rack.code}}{% endblock %}
-{% block subtitle %}Pohľad spredu · skladové poschodia a pozície · SmartWMS 1.3.0{% endblock %}
+{% block subtitle %}Pohľad spredu · skladové poschodia a pozície · SmartWMS 1.3.1{% endblock %}
 {% block content %}
 <section class="panel">
   <p><a href="{{url_for('warehouse_map',w=rack.warehouse_id)}}">← Späť na mapu</a> · {{levels}} poschodí · {{bays}} miest na poschodí</p>
@@ -21,7 +21,7 @@
     <span class="occupancy-key is-blocked">Blokované <b>{{utilization_summary.blocked}}</b></span>
   </div>
   <div class="rack-front">
-    {% for level in range(levels,0,-1) %}
+    {% for level in range(levels,(-1 if include_ground else 0),-1) %}
       <div class="rack-row">
         <div class="rack-level">{{level}}. poschodie</div>
         <div class="rack-cells" style="--rack-columns:{{bays}}">
@@ -35,9 +35,10 @@
                 <span class="occupancy-label">{{u.label}} · {{u.occupied}}/{{u.capacity}} slotov</span>
                 <span class="occupancy-meter" aria-hidden="true"><i style="width:{{u.percent}}%"></i></span>
                 <strong class="occupancy-percent">{{u.percent|int}} %</strong>
-                <div class="rack-actions"><a href="{{url_for('lookup',q=assignment.location.code)}}">Zásoby</a> · <a href="{{url_for('label',kind='location',oid=assignment.location_id)}}" target="_blank">QR</a>
+                {% set d=dimensions.get(assignment.location_id) %}<small>80 × 120 cm štandard · Max. výška: {{d.max_height_cm if d and d.max_height_cm is not none else 'nezadaná'}} cm</small>
+                <div class="rack-actions"><a href="{{url_for('lookup',q=assignment.location.code)}}">Zásoby</a> · <a href="{{url_for('label',kind='location',oid=assignment.location_id)}}" target="_blank">QR</a> · <a href="{{url_for('location_print_label',lid=assignment.location_id)}}" target="_blank">Čiarový štítok</a>
                 {% if can_edit %}· <a href="{{url_for('edit_location',lid=assignment.location_id)}}">Upraviť</a>{% endif %}</div>
-                {% if can_edit %}<details><summary>Premiestniť na iné poschodie/miesto</summary><form method="post" action="{{url_for('edit_rack_slot',rid=rack.id,lid=assignment.location_id)}}"><input type="hidden" name="_csrf" value="{{csrf}}"><label>Poschodie<input type="number" name="level" min="1" max="{{levels}}" value="{{level}}" required></label><label>Miesto zľava<input type="number" name="bay" min="1" max="{{bays}}" value="{{bay}}" required></label><button class="mini" type="submit">Uložiť miesto</button></form></details>{% endif %}
+                {% if can_edit %}<details><summary>Premiestniť na iné poschodie/miesto</summary><form method="post" action="{{url_for('edit_rack_slot',rid=rack.id,lid=assignment.location_id)}}"><input type="hidden" name="_csrf" value="{{csrf}}"><label>Poschodie<input type="number" name="level" min="0" max="{{levels}}" value="{{level}}" required></label><label>Miesto zľava<input type="number" name="bay" min="1" max="{{bays}}" value="{{bay}}" required></label><button class="mini" type="submit">Uložiť miesto</button></form></details>{% endif %}
                 {% if can_edit %}<form method="post" action="{{url_for('rack_unassign',rid=rack.id,lid=assignment.location_id)}}" onsubmit="return confirm('Odpojiť pozíciu od regálu? Zásoby sa nezmenia.')"><input type="hidden" name="_csrf" value="{{csrf}}"><button class="mini outline" type="submit">Odpojiť</button></form>{% endif %}
               {% else %}<span>Voľné miesto</span>{% endif %}
             </div>
@@ -51,7 +52,7 @@
 {% if can_edit %}
 <div class="cols">
   <section class="panel"><h2>Vytvoriť chýbajúce pozície</h2>
-    {% if layout %}<form method="post" action="{{url_for('rack_generate',rid=rack.id)}}"><input type="hidden" name="_csrf" value="{{csrf}}"><label>Zóna<input name="zone" value="Všeobecná" required></label><label>Kapacita jednej pozície (sloty)<input type="number" name="capacity" min="1" value="1" required></label><button>Automaticky vytvoriť pozície</button></form>
+    {% if layout %}<form method="post" action="{{url_for('rack_generate',rid=rack.id)}}"><input type="hidden" name="_csrf" value="{{csrf}}"><label>Zóna<input name="zone" value="Všeobecná" required></label><label>Kapacita jednej pozície (sloty)<input type="number" name="capacity" min="1" value="1" required></label><div class="two"><label>Šírka (cm)<input name="pallet_width_cm" type="number" min="0.1" max="1000" step="0.1" value="80" required></label><label>Hĺbka (cm)<input name="pallet_depth_cm" type="number" min="0.1" max="1000" step="0.1" value="120" required></label><label>Max. výška palety (cm)<input name="max_height_cm" type="number" min="0.1" max="1000" step="0.1" placeholder="Napr. 160"></label></div><label><input type="checkbox" name="include_ground"> Vytvoriť aj 0. poschodie (prízemie)</label><button>Automaticky vytvoriť pozície</button></form>
     <p class="muted">Kódy: {{rack.code}}-01-01, {{rack.code}}-01-02 atď. Existujúce priradenia sa neprepisujú.</p>
     {% else %}<p>Najprv ulož konfiguráciu poschodí.</p>{% endif %}
   </section>
@@ -59,7 +60,7 @@
     {% if layout %}
     <form method="post" action="{{url_for('rack_assign',rid=rack.id)}}"><input type="hidden" name="_csrf" value="{{csrf}}">
       <label>Nepriradená pozícia<select name="location_id" required>{% for l in unassigned %}<option value="{{l.id}}">{{l.code}} – {{l.zone}}</option>{% endfor %}</select></label>
-      <div class="two"><label>Poschodie<input type="number" min="1" max="{{levels}}" name="level" value="1" required></label><label>Miesto zľava<input type="number" min="1" max="{{bays}}" name="bay" value="1" required></label></div>
+      <div class="two"><label>Poschodie<input type="number" min="0" max="{{levels}}" name="level" value="1" required></label><label>Miesto zľava<input type="number" min="1" max="{{bays}}" name="bay" value="1" required></label></div>
       <button {% if not unassigned %}disabled{% endif %}>Priradiť pozíciu</button></form>
     <p class="muted">ID existujúcej pozície, zásoby aj história pohybov zostanú zachované.</p>
     {% else %}<p>Najprv ulož konfiguráciu poschodí.</p>{% endif %}
