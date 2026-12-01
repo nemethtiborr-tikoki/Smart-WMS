@@ -185,6 +185,47 @@ def locations():
     occupied={l.id:len([s for s in stocks if s.location_id==l.id]) for l in ls}
     return render_template('locations.html',warehouses=wh,locations=ls,occupied=occupied)
 
+@app.route('/locations/<int:lid>/edit', methods=['GET', 'POST'])
+@roles('admin', 'manager')
+@form_or_error
+def edit_location(lid):
+    from flask import g
+    loc = g.db.get(Location, lid)
+    if loc is None:
+        abort(404)
+    if request.method == 'POST':
+        code = request.form.get('code', '').strip().upper()
+        zone = request.form.get('zone', '').strip()
+        if not code or len(code) > 80:
+            raise StockError('Kód pozície musí mať 1 až 80 znakov.')
+        if not zone or len(zone) > 80:
+            raise StockError('Zóna musí mať 1 až 80 znakov.')
+        capacity = amount(request.form.get('capacity', ''), False)
+        if capacity < 1 or capacity != capacity.to_integral_value():
+            raise StockError('Kapacita musí byť kladný celý počet slotov.')
+        x = int(request.form.get('x', ''))
+        y = int(request.form.get('y', ''))
+        map_geometry(x, y, 8, 11)
+        occupied = g.db.scalar(select(func.count(Stock.id)).where(Stock.location_id == loc.id, Stock.qty > 0)) or 0
+        if capacity < occupied:
+            raise StockError(f'Kapacita nesmie byť nižšia ako počet obsadených slotov ({occupied}).')
+        duplicate = g.db.scalar(select(Location.id).where(Location.warehouse_id == loc.warehouse_id, Location.code == code, Location.id != loc.id))
+        if duplicate is not None:
+            raise StockError('V tomto sklade už existuje pozícia s rovnakým kódom.')
+        old = f'{loc.code} / {loc.zone} / {loc.capacity} / {loc.x},{loc.y} / blocked={loc.blocked}'
+        loc.code = code
+        loc.zone = zone
+        loc.capacity = capacity
+        loc.x = x
+        loc.y = y
+        loc.blocked = request.form.get('blocked') == 'on'
+        g.db.add(Audit(user_id=g.user.id, action='location.edit', detail=f'id={lid}; pred={old}; po={code} / {zone} / {capacity} / {x},{y} / blocked={loc.blocked}'))
+        g.db.commit()
+        flash('Skladová pozícia bola upravená.', 'success')
+        return redirect(url_for('warehouse_map', w=loc.warehouse_id) if request.form.get('return_to') == 'map' else url_for('locations'))
+    occupied = g.db.scalar(select(func.count(Stock.id)).where(Stock.location_id == loc.id, Stock.qty > 0)) or 0
+    return render_template('edit_location.html', loc=loc, occupied=occupied, return_to=request.args.get('return_to', 'locations'))
+
 @app.post('/locations/<int:lid>/toggle')
 @roles('admin','manager')
 def toggle_location(lid):

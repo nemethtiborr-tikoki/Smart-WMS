@@ -23,6 +23,7 @@
       <div class="map-node {% if l.blocked or ratio>=1 %}full{% elif ratio>=0.75 %}almost{% else %}free{% endif %} {% if can_edit %}draggable{% endif %}" data-kind="location" data-id="{{l.id}}" data-x="{{l.x}}" data-y="{{l.y}}" data-w="8" data-h="11" style="left:{{l.x}}%;top:{{l.y}}%;width:8%;height:11%" tabindex="0">
         <strong>{{l.code}}</strong><small>{{l.zone}}</small><span>{{occupied[l.id]}}/{{l.capacity|int}} slotov</span>
         <a href="{{url_for('lookup',q=l.code)}}" title="Zobraziť zásoby pozície {{l.code}}">Zásoby ↗</a>
+        {% if can_edit %}<a href="{{url_for('edit_location',lid=l.id,return_to='map')}}" title="Upraviť pozíciu {{l.code}}">Upraviť</a>{% endif %}
       </div>
     {% endfor %}
   </div>

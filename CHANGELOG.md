@@ -1,10 +1,9 @@
-# Zmeny SmartWMS
+# SmartWMS v1.1.3 – editovanie skladových pozícií
 
-## v1.1.0 – grafický editor skladu
-- Editor regálov, uličiek, pracovísk a stien vrátane rozmerov (v % mapy).
-- Presúvanie objektov a skladových pozícií myšou alebo dotykom, uloženie súradníc do PostgreSQL.
-- Pri presune regálu sa presúvajú aj existujúce pozície nachádzajúce sa vo vnútri jeho pôvodného obdĺžnika.
-- Nová tabuľka `map_objects` sa vytvára automaticky bez zmeny existujúcich tabuliek.
-- Administrátor a manažér môžu mapu upravovať; operátor a viewer ju iba zobrazujú.
-- Audit vytvorenia, presunu a odstránenia grafických objektov.
-- Zachované pôvodné produkty, sklady, lokácie, zásoby a skladové pohyby.
+- Editovanie existujúcich pozícií zo zoznamu a z mapy.
+- Zmena kódu, zóny, kapacity, súradníc a blokovania.
+- Validácia duplicít kódu, kapacity podľa obsadených slotov a hraníc mapy.
+- Zachovanie ID pozície, skladových zásob, histórie a väzieb na úlohy.
+- Audit zmeny.
+- Opravená šablóna mapy v1.1.2 je súčasťou balíka.
+- Bez databázovej migrácie.
