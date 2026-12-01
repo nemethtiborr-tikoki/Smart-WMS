@@ -1,0 +1,10 @@
+{% extends 'base.html' %}
+{% block heading %}Upraviť sklad{% endblock %}
+{% block subtitle %}Zmena označenia a názvu skladu bez zmeny skladových údajov{% endblock %}
+{% block content %}<section class="panel"><h2>{{warehouse.code}} – {{warehouse.name}}</h2>
+<form method="post"><input type="hidden" name="_csrf" value="{{csrf}}">
+<label>Kód skladu<input name="code" value="{{warehouse.code}}" maxlength="40" required></label>
+<label>Názov skladu<input name="name" value="{{warehouse.name}}" maxlength="160" required></label>
+<p class="muted">ID skladu, všetky pozície, regály a skladové pohyby zostanú zachované.</p>
+<button>Uložiť zmeny</button> <a class="secondary" href="{{url_for('locations')}}">Zrušiť</a>
+</form></section>{% endblock %}

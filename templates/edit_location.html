@@ -1,0 +1,25 @@
+{% extends 'base.html' %}
+{% block heading %}Upraviť skladovú pozíciu{% endblock %}
+{% block subtitle %}{{ loc.warehouse.code }} – {{ loc.code }} · SmartWMS v1.1.6{% endblock %}
+{% block content %}
+<section class="panel">
+  <h2>Údaje skladovej pozície</h2>
+  <p class="muted">ID pozície: {{ loc.id }} · Sklad: {{ loc.warehouse.code }} – {{ loc.warehouse.name }} (priradenie zostáva zachované)</p>
+  <p class="muted">Obsadené sloty: {{ occupied }}. Kapacita nemôže byť znížená pod tento počet.</p>
+  <form method="post" action="{{ url_for('edit_location',lid=loc.id) }}">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="return_to" value="{{ 'map' if return_to == 'map' else 'locations' }}">
+    <label>Kód pozície<input name="code" value="{{ loc.code }}" maxlength="80" required></label>
+    <label>Zóna<input name="zone" value="{{ loc.zone }}" maxlength="80" required></label>
+    <label>Kapacita (počet slotov SKU/šarža)<input type="number" name="capacity" value="{{ loc.capacity | int }}" min="{{ [occupied,1] | max }}" step="1" required></label>
+    <div class="two">
+      <label>Poloha X (% mapy)<input type="number" name="x" value="{{ loc.x }}" min="0" max="92" step="1" required></label>
+      <label>Poloha Y (% mapy)<input type="number" name="y" value="{{ loc.y }}" min="0" max="89" step="1" required></label>
+    </div>
+    <label><input type="checkbox" name="blocked" {% if loc.blocked %}checked{% endif %}> Blokovaná pozícia</label>
+    <p class="muted">Zmena kódu ani polohy nemení ID pozície, skladové množstvá alebo historické pohyby.</p>
+    <button type="submit">Uložiť zmeny</button>
+    <a class="secondary" href="{{ url_for('warehouse_map',w=loc.warehouse_id) if return_to == 'map' else url_for('locations') }}">Zrušiť</a>
+  </form>
+</section>
+{% endblock %}

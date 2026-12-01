@@ -1,0 +1,12 @@
+{% extends 'base.html' %}
+{% block heading %}Upraviť objekt mapy{% endblock %}
+{% block subtitle %}Regál, ulička, pracovisko alebo prekážka{% endblock %}
+{% block content %}<section class="panel"><h2>{{obj.code}}</h2>
+<p class="muted">Typ objektu: {{obj.kind}} · Sklad ID {{obj.warehouse_id}}. Typ zostáva nezmenený.</p>
+<form method="post"><input type="hidden" name="_csrf" value="{{csrf}}">
+<label>Označenie<input name="code" value="{{obj.code}}" maxlength="80" required></label>
+<div class="two"><label>Poloha X (%)<input type="number" name="x" value="{{obj.x}}" min="0" max="98" required></label><label>Poloha Y (%)<input type="number" name="y" value="{{obj.y}}" min="0" max="98" required></label></div>
+<div class="two"><label>Šírka (%)<input type="number" name="width" value="{{obj.width}}" min="2" max="80" required></label><label>Výška (%)<input type="number" name="height" value="{{obj.height}}" min="2" max="80" required></label></div>
+<p class="muted">Priradenia pozícií k regálu sa zachovajú. Pri posune regálu sa priradené pozície posunú spolu s ním.</p>
+<button>Uložiť zmeny</button> <a class="secondary" href="{{url_for('warehouse_map',w=obj.warehouse_id)}}">Zrušiť</a>
+</form></section>{% endblock %}
