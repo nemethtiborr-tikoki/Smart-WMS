@@ -5,7 +5,7 @@ from flask import Flask, render_template, request, redirect, url_for, session, f
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
-from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, now
+from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, RackLayout, RackSlot, now
 from services import process, inventory, recommend, StockError, amount, safe_lot
 import qrcode
 import qrcode.image.svg
@@ -250,7 +250,7 @@ def warehouse_map():
     stocks=g.db.execute(select(Stock).where(Stock.qty>0, Stock.location_id.in_([l.id for l in locations]))).scalars().all() if locations else []
     occupied={l.id:len([s for s in stocks if s.location_id==l.id]) for l in locations}
     can_edit=g.user.role in ('admin','manager')
-    return render_template('map.html',warehouses=wh,selected=selected,locations=locations,objects=objects,occupied=occupied,can_edit=can_edit)
+    return render_template('map.html',warehouses=wh,selected=selected,locations=locations,objects=objects,occupied=occupied,can_edit=can_edit,rack_links={row.location_id:row for row in g.db.execute(select(RackSlot).where(RackSlot.rack_id.in_([o.id for o in objects if o.kind=='rack']))).scalars().all()})
 
 @app.post('/map/objects')
 @roles('admin','manager')
@@ -284,6 +284,8 @@ def map_move():
             target=g.db.get(Location,obj_id)
             if target is None: abort(404)
             map_geometry(x,y,8,11)
+            if g.db.scalar(select(RackSlot.id).where(RackSlot.location_id==obj_id)) is not None:
+                raise StockError('Pozícia je priradená k regálu. Jej polohu uprav presunom celého regálu alebo ju najprv odpoj.')
             target.x=x; target.y=y
         elif kind=='object':
             target=g.db.get(MapObject,obj_id)
@@ -293,8 +295,10 @@ def map_move():
             if target.kind=='rack':
                 dx=x-target.x; dy=y-target.y
                 locs=g.db.execute(select(Location).where(Location.warehouse_id==target.warehouse_id).with_for_update()).scalars().all()
+                mapping=g.db.execute(select(RackSlot).where(RackSlot.rack_id==target.id)).scalars().all()
+                bound_ids={s.location_id for s in mapping}
                 for loc in locs:
-                    if target.x <= loc.x < target.x+target.width and target.y <= loc.y < target.y+target.height:
+                    if loc.id in bound_ids or (target.x <= loc.x < target.x+target.width and target.y <= loc.y < target.y+target.height and g.db.scalar(select(RackSlot.id).where(RackSlot.location_id==loc.id)) is None):
                         nx=loc.x+dx; ny=loc.y+dy
                         map_geometry(nx,ny,8,11)
                         loc.x=nx; loc.y=ny
@@ -315,11 +319,123 @@ def map_delete_object(oid):
     obj=g.db.get(MapObject,oid)
     if not obj: abort(404)
     wid=obj.warehouse_id
+    links=g.db.scalar(select(func.count(RackSlot.id)).where(RackSlot.rack_id==oid)) or 0
+    if links:raise StockError('Regál má priradené skladové pozície. Najprv ich odpoj v pohľade na regál.')
+    layout=g.db.get(RackLayout,oid)
+    if layout:g.db.delete(layout);g.db.flush()
     g.db.delete(obj)
     g.db.add(Audit(user_id=g.user.id,action='map.object.delete',detail=f'{wid}:{obj.code}'))
     g.db.commit()
     flash('Grafický objekt odstránený. Skladové zásoby a lokácie sa nemenili.','success')
     return redirect(url_for('warehouse_map',w=wid))
+
+# Rack frontage: racks are the existing map objects. Stock locations retain original IDs.
+def rack_slot_coordinates(rack, level, bay, levels, bays):
+    # Compact marker position on the ground plan, not a physical 3D projection.
+    x = rack.x + min(max(0, rack.width-8), int((bay-.5)*max(0,rack.width-8)/max(1,bays)))
+    y = rack.y + min(max(0, rack.height-11), int((levels-level+.5)*max(0,rack.height-11)/max(1,levels)))
+    return min(92,max(0,x)), min(89,max(0,y))
+
+@app.get('/racks/<int:rid>')
+@login_required
+def rack_detail(rid):
+    from flask import g
+    rack=g.db.get(MapObject,rid)
+    if rack is None or rack.kind!='rack':abort(404)
+    layout=g.db.get(RackLayout,rid)
+    slots=g.db.execute(select(RackSlot).where(RackSlot.rack_id==rid)).scalars().all()
+    slotmap={(slot.level,slot.bay):slot for slot in slots}
+    locs=g.db.execute(select(Location).where(Location.warehouse_id==rack.warehouse_id).order_by(Location.code)).scalars().all()
+    linked_ids=set(g.db.execute(select(RackSlot.location_id)).scalars().all())
+    unassigned=[l for l in locs if l.id not in linked_ids]
+    stocks=g.db.execute(select(Stock).where(Stock.location_id.in_([s.location_id for s in slots]),Stock.qty>0)).scalars().all() if slots else []
+    stock_by_location={s.location_id:[] for s in slots}
+    for st in stocks:stock_by_location.setdefault(st.location_id,[]).append(st)
+    levels=layout.levels if layout else max([s.level for s in slots],default=1)
+    bays=layout.bays if layout else max([s.bay for s in slots],default=1)
+    return render_template('rack_detail.html',rack=rack,layout=layout,levels=levels,bays=bays,slots=slotmap,unassigned=unassigned,stock_by_location=stock_by_location,can_edit=g.user.role in ('admin','manager'))
+
+@app.post('/racks/<int:rid>/configure')
+@roles('admin','manager')
+@form_or_error
+def rack_configure(rid):
+    from flask import g
+    rack=g.db.get(MapObject,rid)
+    if rack is None or rack.kind!='rack':abort(404)
+    levels=int(request.form.get('levels','0'));bays=int(request.form.get('bays','0'))
+    if not (1<=levels<=20 and 1<=bays<=30 and levels*bays<=300):
+        raise StockError('Rozsah je 1–20 poschodí a 1–30 miest na poschodí, najviac 300 pozícií.')
+    existing=g.db.execute(select(RackSlot).where(RackSlot.rack_id==rid)).scalars().all()
+    if any(s.level>levels or s.bay>bays for s in existing):
+        raise StockError('Nové rozmery by odstránili priradené pozície. Najprv ich odpoj alebo presuň.')
+    layout=g.db.get(RackLayout,rid)
+    if layout is None:layout=RackLayout(rack_id=rid);g.db.add(layout)
+    layout.levels=levels;layout.bays=bays
+    g.db.add(Audit(user_id=g.user.id,action='rack.configure',detail=f'{rid}: {levels}x{bays}'))
+    g.db.commit();flash('Rozloženie regálu uložené.','success')
+    return redirect(url_for('rack_detail',rid=rid))
+
+@app.post('/racks/<int:rid>/generate')
+@roles('admin','manager')
+@form_or_error
+def rack_generate(rid):
+    from flask import g
+    rack=g.db.get(MapObject,rid);layout=g.db.get(RackLayout,rid)
+    if rack is None or rack.kind!='rack' or layout is None:raise StockError('Najprv nastav počet poschodí a pozícií.')
+    slots=g.db.execute(select(RackSlot).where(RackSlot.rack_id==rid)).scalars().all()
+    occupied={(s.level,s.bay) for s in slots}
+    existing_codes=set(g.db.execute(select(Location.code).where(Location.warehouse_id==rack.warehouse_id)).scalars().all())
+    pending=[]
+    for level in range(1,layout.levels+1):
+        for bay in range(1,layout.bays+1):
+            if (level,bay) in occupied:continue
+            code=f'{rack.code}-{level:02d}-{bay:02d}'
+            if len(code)>80 or code in existing_codes:
+                raise StockError(f'Kód {code} už existuje alebo je príliš dlhý. Pri zhodnom kóde priraď pôvodnú pozíciu manuálne.')
+            pending.append((level,bay,code));existing_codes.add(code)
+    zone=request.form.get('zone','Všeobecná').strip()[:80] or 'Všeobecná'
+    capacity=amount(request.form.get('capacity','1'),False)
+    if capacity<1 or capacity!=capacity.to_integral_value():raise StockError('Kapacita musí byť kladný celý počet slotov.')
+    for level,bay,code in pending:
+        x,y=rack_slot_coordinates(rack,level,bay,layout.levels,layout.bays)
+        loc=Location(warehouse_id=rack.warehouse_id,code=code,zone=zone,capacity=capacity,x=x,y=y,width=1,height=1)
+        g.db.add(loc);g.db.flush()
+        g.db.add(RackSlot(rack_id=rid,location_id=loc.id,level=level,bay=bay))
+    g.db.add(Audit(user_id=g.user.id,action='rack.generate',detail=f'rack={rid}; count={len(pending)}'))
+    g.db.commit();flash(f'Vytvorených {len(pending)} nových pozícií.','success')
+    return redirect(url_for('rack_detail',rid=rid))
+
+@app.post('/racks/<int:rid>/assign')
+@roles('admin','manager')
+@form_or_error
+def rack_assign(rid):
+    from flask import g
+    rack=g.db.get(MapObject,rid);layout=g.db.get(RackLayout,rid)
+    if rack is None or rack.kind!='rack' or layout is None:raise StockError('Najprv nastav rozloženie regálu.')
+    lid=getint('location_id');level=getint('level');bay=getint('bay')
+    if not(1<=level<=layout.levels and 1<=bay<=layout.bays):raise StockError('Poschodie alebo pozícia je mimo regálu.')
+    loc=g.db.get(Location,lid)
+    if loc is None or loc.warehouse_id!=rack.warehouse_id:raise StockError('Pozícia musí patriť k rovnakému skladu.')
+    if g.db.scalar(select(RackSlot.id).where(RackSlot.location_id==lid)) is not None:raise StockError('Pozícia už je priradená k regálu. Najprv ju odpoj.')
+    if g.db.scalar(select(RackSlot.id).where(RackSlot.rack_id==rid,RackSlot.level==level,RackSlot.bay==bay)) is not None:raise StockError('Toto miesto už je obsadené.')
+    x,y=rack_slot_coordinates(rack,level,bay,layout.levels,layout.bays)
+    loc.x=x;loc.y=y
+    g.db.add(RackSlot(rack_id=rid,location_id=lid,level=level,bay=bay))
+    g.db.add(Audit(user_id=g.user.id,action='rack.assign',detail=f'rack={rid};location={lid};level={level};bay={bay}'))
+    g.db.commit();flash('Existujúca pozícia bola priradená bez zmeny zásob.','success')
+    return redirect(url_for('rack_detail',rid=rid))
+
+@app.post('/racks/<int:rid>/unassign/<int:lid>')
+@roles('admin','manager')
+@form_or_error
+def rack_unassign(rid,lid):
+    from flask import g
+    link=g.db.scalar(select(RackSlot).where(RackSlot.rack_id==rid,RackSlot.location_id==lid))
+    if link is None:abort(404)
+    g.db.delete(link)
+    g.db.add(Audit(user_id=g.user.id,action='rack.unassign',detail=f'rack={rid};location={lid}'))
+    g.db.commit();flash('Pozícia odpojená od regálu, zásoby zostali nedotknuté.','success')
+    return redirect(url_for('rack_detail',rid=rid))
 
 @app.route('/operations',methods=['GET','POST'])
 @roles('admin','manager','operator')

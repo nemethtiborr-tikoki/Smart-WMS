@@ -1,6 +1,6 @@
 {% extends 'base.html' %}
 {% block heading %}Editor mapy skladu{% endblock %}
-{% block subtitle %}SmartWMS v1.1.2 · Grafické regály, uličky a polohy skladových pozícií{% endblock %}
+{% block subtitle %}SmartWMS v1.1.4 · Grafické regály, uličky a polohy skladových pozícií{% endblock %}
 {% block content %}
 <div class="panel">
   <form method="get" class="inline"><label>Sklad
@@ -15,13 +15,13 @@
   <div id="visualMap" class="visual-map" data-can-edit="{{'1' if can_edit else '0'}}" data-move-url="{{url_for('map_move')}}" data-csrf="{{csrf}}">
     {% for obj in objects %}
       <div class="map-shape shape-{{obj.kind}} {% if can_edit %}draggable{% endif %}" data-kind="object" data-id="{{obj.id}}" data-x="{{obj.x}}" data-y="{{obj.y}}" data-w="{{obj.width}}" data-h="{{obj.height}}" style="left:{{obj.x}}%;top:{{obj.y}}%;width:{{obj.width}}%;height:{{obj.height}}%" tabindex="0" title="{{obj.code}} · {{obj.kind}}">
-        <strong>{{obj.code}}</strong><small>{{ {'rack':'REGÁL','aisle':'ULIČKA','work':'PRACOVISKO','wall':'STENA'}.get(obj.kind,'OBJEKT') }}</small>
+        <strong>{{obj.code}}</strong>{% if obj.kind=='rack' %}<a class="rack-open" href="{{url_for('rack_detail',rid=obj.id)}}" title="Zobraziť poschodia a pozície">Otvoriť regál ↗</a>{% endif %}<small>{{ {'rack':'REGÁL','aisle':'ULIČKA','work':'PRACOVISKO','wall':'STENA'}.get(obj.kind,'OBJEKT') }}</small>
       </div>
     {% endfor %}
     {% for l in locations %}
       {% set ratio=(occupied[l.id] / (l.capacity|float)) if l.capacity else 1 %}
       <div class="map-node {% if l.blocked or ratio>=1 %}full{% elif ratio>=0.75 %}almost{% else %}free{% endif %} {% if can_edit %}draggable{% endif %}" data-kind="location" data-id="{{l.id}}" data-x="{{l.x}}" data-y="{{l.y}}" data-w="8" data-h="11" style="left:{{l.x}}%;top:{{l.y}}%;width:8%;height:11%" tabindex="0">
-        <strong>{{l.code}}</strong><small>{{l.zone}}</small><span>{{occupied[l.id]}}/{{l.capacity|int}} slotov</span>
+        <strong>{{l.code}}</strong><small>{{l.zone}}</small>{% if l.id in rack_links %}<span title="Poschodie a miesto">P{{rack_links[l.id].level}} / M{{rack_links[l.id].bay}}</span>{% endif %}<span>{{occupied[l.id]}}/{{l.capacity|int}} slotov</span>
         <a href="{{url_for('lookup',q=l.code)}}" title="Zobraziť zásoby pozície {{l.code}}">Zásoby ↗</a>
         {% if can_edit %}<a href="{{url_for('edit_location',lid=l.id,return_to='map')}}" title="Upraviť pozíciu {{l.code}}">Upraviť</a>{% endif %}
       </div>
@@ -46,7 +46,7 @@
     <div class="table-scroll"><table><thead><tr><th>Objekt</th><th>Typ</th><th>Poloha</th><th></th></tr></thead><tbody>
       {% for obj in objects %}<tr><td>{{obj.code}}</td><td>{{obj.kind}}</td><td>{{obj.x}}, {{obj.y}}</td><td><form method="post" action="{{url_for('map_delete_object',oid=obj.id)}}" onsubmit="return confirm('Odstrániť grafický objekt? Skladové pozície a zásoby zostanú zachované.')"><input type="hidden" name="_csrf" value="{{csrf}}"><button class="mini secondary">Odstrániť</button></form></td></tr>{% else %}<tr><td colspan="4">Zatiaľ žiadne grafické objekty</td></tr>{% endfor %}
     </tbody></table></div>
-    <p class="muted">Skladové pozície vytvoríš cez <a href="{{url_for('locations')}}">Lokácie</a>. Grafický regál predstavuje len umiestnenie; neovplyvňuje množstvá ani skladové pohyby.</p>
+    <p class="muted">Skladové pozície vytvoríš cez <a href="{{url_for('locations')}}">Lokácie</a>. Otvor regál na mape a nastav jeho poschodia a pozície. Existujúce skladové karty a zásoby zostávajú naviazané na ID pozície.</p>
   </section>
 </div>
 {% endif %}

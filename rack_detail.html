@@ -1,0 +1,58 @@
+{% extends 'base.html' %}
+{% block heading %}Regál {{rack.code}}{% endblock %}
+{% block subtitle %}Pohľad spredu · skladové poschodia a pozície · SmartWMS 1.1.4{% endblock %}
+{% block content %}
+<section class="panel">
+  <p><a href="{{url_for('warehouse_map',w=rack.warehouse_id)}}">← Späť na mapu</a> · {{levels}} poschodí · {{bays}} miest na poschodí</p>
+  {% if can_edit %}
+  <details {% if not layout %}open{% endif %}><summary><strong>Konfigurácia regálu</strong></summary>
+    <form method="post" action="{{url_for('rack_configure',rid=rack.id)}}">
+      <input type="hidden" name="_csrf" value="{{csrf}}">
+      <div class="two"><label>Počet poschodí (1–20)<input name="levels" type="number" min="1" max="20" value="{{levels}}" required></label><label>Počet pozícií na poschodí (1–30)<input name="bays" type="number" min="1" max="30" value="{{bays}}" required></label></div>
+      <button>Uložiť rozloženie</button>
+    </form>
+  </details>
+  {% endif %}
+  <div class="rack-front">
+    {% for level in range(levels,0,-1) %}
+      <div class="rack-row">
+        <div class="rack-level">{{level}}. poschodie</div>
+        <div class="rack-cells" style="--rack-columns:{{bays}}">
+          {% for bay in range(1,bays+1) %}
+            {% set assignment=slots.get((level,bay)) %}
+            <div class="rack-cell {% if assignment %}{% if assignment.location.blocked %}rack-blocked{% elif stock_by_location.get(assignment.location_id) %}rack-used{% else %}rack-empty{% endif %}{% else %}rack-unassigned{% endif %}">
+              <span class="rack-bay">Miesto {{'%02d'|format(bay)}}</span>
+              {% if assignment %}
+                <strong>{{assignment.location.code}}</strong>
+                <span>{{ stock_by_location.get(assignment.location_id,[])|length }} aktívnych skladových záznamov</span>
+                <div class="rack-actions"><a href="{{url_for('lookup',q=assignment.location.code)}}">Zásoby</a> · <a href="{{url_for('label',kind='location',oid=assignment.location_id)}}" target="_blank">QR</a>
+                {% if can_edit %}· <a href="{{url_for('edit_location',lid=assignment.location_id)}}">Upraviť</a>{% endif %}</div>
+                {% if can_edit %}<form method="post" action="{{url_for('rack_unassign',rid=rack.id,lid=assignment.location_id)}}" onsubmit="return confirm('Odpojiť pozíciu od regálu? Zásoby sa nezmenia.')"><input type="hidden" name="_csrf" value="{{csrf}}"><button class="mini outline" type="submit">Odpojiť</button></form>{% endif %}
+              {% else %}<span>Voľné miesto</span>{% endif %}
+            </div>
+          {% endfor %}
+        </div>
+      </div>
+    {% endfor %}
+  </div>
+  <p class="muted">Zelená = obsahuje zásoby · Sivá = prázdna pozícia · Červená = blokovaná · Prerušovaná = zatiaľ nevytvorená pozícia. Obsadenosť sa ráta zo skladových záznamov, nie z fyzických rozmerov.</p>
+</section>
+{% if can_edit %}
+<div class="cols">
+  <section class="panel"><h2>Vytvoriť chýbajúce pozície</h2>
+    {% if layout %}<form method="post" action="{{url_for('rack_generate',rid=rack.id)}}"><input type="hidden" name="_csrf" value="{{csrf}}"><label>Zóna<input name="zone" value="Všeobecná" required></label><label>Kapacita jednej pozície (sloty)<input type="number" name="capacity" min="1" value="1" required></label><button>Automaticky vytvoriť pozície</button></form>
+    <p class="muted">Kódy: {{rack.code}}-01-01, {{rack.code}}-01-02 atď. Existujúce priradenia sa neprepisujú.</p>
+    {% else %}<p>Najprv ulož konfiguráciu poschodí.</p>{% endif %}
+  </section>
+  <section class="panel"><h2>Priradiť existujúcu pozíciu</h2>
+    {% if layout %}
+    <form method="post" action="{{url_for('rack_assign',rid=rack.id)}}"><input type="hidden" name="_csrf" value="{{csrf}}">
+      <label>Nepriradená pozícia<select name="location_id" required>{% for l in unassigned %}<option value="{{l.id}}">{{l.code}} – {{l.zone}}</option>{% endfor %}</select></label>
+      <div class="two"><label>Poschodie<input type="number" min="1" max="{{levels}}" name="level" value="1" required></label><label>Miesto zľava<input type="number" min="1" max="{{bays}}" name="bay" value="1" required></label></div>
+      <button {% if not unassigned %}disabled{% endif %}>Priradiť pozíciu</button></form>
+    <p class="muted">ID existujúcej pozície, zásoby aj história pohybov zostanú zachované.</p>
+    {% else %}<p>Najprv ulož konfiguráciu poschodí.</p>{% endif %}
+  </section>
+</div>
+{% endif %}
+{% endblock %}

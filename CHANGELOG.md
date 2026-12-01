@@ -1,3 +1,10 @@
+## v1.1.4 – Hierarchické regály
+- Pohľad na regál spredu a poschodia/miesta.
+- Nastavenie počtu poschodí a miest; generovanie skladových pozícií a QR.
+- Priradenie existujúcej skladovej pozície bez zmeny jej ID alebo zásob.
+- Bezpečné odpojenie, ochrana pred odstránením regálu s priradeniami, audit zmien.
+- Dve nové tabuľky `rack_layouts` a `rack_slots` bez zmeny existujúcich tabuliek.
+
 # SmartWMS v1.1.3 – editovanie skladových pozícií
 
 - Editovanie existujúcich pozícií zo zoznamu a z mapy.

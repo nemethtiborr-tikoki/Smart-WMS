@@ -49,6 +49,26 @@ class MapObject(Base):
     height=Column(Integer,nullable=False,default=22)
     __table_args__=(UniqueConstraint('warehouse_id','code'),)
 
+class RackLayout(Base):
+    """Independent rack layout. The visual rack is a MapObject(kind='rack')."""
+    __tablename__='rack_layouts'
+    rack_id=Column(Integer,ForeignKey('map_objects.id'),primary_key=True)
+    levels=Column(Integer,nullable=False,default=1)
+    bays=Column(Integer,nullable=False,default=1)
+    rack=relationship('MapObject')
+
+class RackSlot(Base):
+    """Stable mapping between an existing stock location and rack/level/bay."""
+    __tablename__='rack_slots'
+    id=Column(Integer,primary_key=True)
+    rack_id=Column(Integer,ForeignKey('map_objects.id'),nullable=False)
+    location_id=Column(Integer,ForeignKey('locations.id'),nullable=False,unique=True)
+    level=Column(Integer,nullable=False)
+    bay=Column(Integer,nullable=False)
+    location=relationship('Location')
+    rack=relationship('MapObject')
+    __table_args__=(UniqueConstraint('rack_id','level','bay',name='uq_rack_level_bay'),)
+
 class Product(Base):
     __tablename__='products'
     id=Column(Integer,primary_key=True)
