@@ -7,6 +7,7 @@ from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
 from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, RackLayout, RackSlot, PutawayRule, now
 from services import process, inventory, recommend, recommend_detailed, StockError, amount, safe_lot
+from occupancy import warehouse_occupancy, location_utilization
 import qrcode
 import qrcode.image.svg
 
@@ -272,7 +273,8 @@ def warehouse_map():
     stocks=g.db.execute(select(Stock).where(Stock.qty>0, Stock.location_id.in_([l.id for l in locations]))).scalars().all() if locations else []
     occupied={l.id:len([s for s in stocks if s.location_id==l.id]) for l in locations}
     can_edit=g.user.role in ('admin','manager')
-    return render_template('map.html',warehouses=wh,selected=selected,locations=locations,objects=objects,occupied=occupied,can_edit=can_edit,rack_links={row.location_id:row for row in g.db.execute(select(RackSlot).where(RackSlot.rack_id.in_([o.id for o in objects if o.kind=='rack']))).scalars().all()})
+    utilization, utilization_summary = warehouse_occupancy(locations, occupied)
+    return render_template('map.html',warehouses=wh,selected=selected,locations=locations,objects=objects,occupied=occupied,utilization=utilization,utilization_summary=utilization_summary,can_edit=can_edit,rack_links={row.location_id:row for row in g.db.execute(select(RackSlot).where(RackSlot.rack_id.in_([o.id for o in objects if o.kind=='rack']))).scalars().all()})
 
 @app.post('/map/objects')
 @roles('admin','manager')
@@ -404,9 +406,10 @@ def rack_detail(rid):
     stocks=g.db.execute(select(Stock).where(Stock.location_id.in_([s.location_id for s in slots]),Stock.qty>0)).scalars().all() if slots else []
     stock_by_location={s.location_id:[] for s in slots}
     for st in stocks:stock_by_location.setdefault(st.location_id,[]).append(st)
+    utilization, utilization_summary = warehouse_occupancy([slot.location for slot in slots], {loc_id:len(items) for loc_id,items in stock_by_location.items()})
     levels=layout.levels if layout else max([s.level for s in slots],default=1)
     bays=layout.bays if layout else max([s.bay for s in slots],default=1)
-    return render_template('rack_detail.html',rack=rack,layout=layout,levels=levels,bays=bays,slots=slotmap,unassigned=unassigned,stock_by_location=stock_by_location,can_edit=g.user.role in ('admin','manager'))
+    return render_template('rack_detail.html',rack=rack,layout=layout,levels=levels,bays=bays,slots=slotmap,unassigned=unassigned,stock_by_location=stock_by_location,utilization=utilization,utilization_summary=utilization_summary,can_edit=g.user.role in ('admin','manager'))
 
 @app.post('/racks/<int:rid>/configure')
 @roles('admin','manager')

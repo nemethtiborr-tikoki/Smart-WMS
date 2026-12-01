@@ -1,13 +1,20 @@
 {% extends 'base.html' %}
 {% block heading %}Editor mapy skladu{% endblock %}
-{% block subtitle %}SmartWMS v1.1.4 · Grafické regály, uličky a polohy skladových pozícií{% endblock %}
+{% block subtitle %}SmartWMS v1.3.0 · Farebná obsadenosť skladových pozícií{% endblock %}
 {% block content %}
 <div class="panel">
   <form method="get" class="inline"><label>Sklad
     <select name="w" onchange="this.form.submit()">{% for w in warehouses %}<option value="{{w.id}}" {% if w.id==selected %}selected{% endif %}>{{w.code}} – {{w.name}}</option>{% endfor %}</select>
   </label><button class="secondary">Zobraziť mapu</button></form>
   {% if not warehouses %}<p>Najprv vytvor sklad v sekcii <a href="{{ url_for('locations') }}">Lokácie</a>.</p>{% else %}
-  <div class="legend"><span class="tag green">Voľná kapacita</span><span class="tag amber">Takmer obsadené</span><span class="tag red">Plné / blokované</span><span class="tag">Regál – modrý rám</span></div>
+  <div class="occupancy-summary" aria-label="Prehľad obsadenosti skladu">
+    <span class="occupancy-key is-empty">Prázdne <b>{{utilization_summary.empty}}</b></span>
+    <span class="occupancy-key is-free">Voľné <b>{{utilization_summary.free}}</b></span>
+    <span class="occupancy-key is-almost">Takmer plné (≥ 75 %) <b>{{utilization_summary.almost}}</b></span>
+    <span class="occupancy-key is-full">Plné <b>{{utilization_summary.full}}</b></span>
+    <span class="occupancy-key is-blocked">Blokované <b>{{utilization_summary.blocked}}</b></span>
+    <span class="occupancy-total">Spolu {{utilization_summary.total}} pozícií</span>
+  </div>
   <div class="map-toolbar">
     {% if can_edit %}<span>Režim úprav zapnutý – potiahni regál alebo skladovú pozíciu myšou.</span>{% else %}<span>Mapa iba na čítanie. Úpravy povoľuje rola administrátor/manažér.</span>{% endif %}
     <span id="mapStatus" aria-live="polite">Uložené pozície sa načítavajú z databázy.</span>
@@ -19,15 +26,15 @@
       </div>
     {% endfor %}
     {% for l in locations %}
-      {% set ratio=(occupied[l.id] / (l.capacity|float)) if l.capacity else 1 %}
-      <div class="map-node {% if l.blocked or ratio>=1 %}full{% elif ratio>=0.75 %}almost{% else %}free{% endif %} {% if can_edit %}draggable{% endif %}" data-kind="location" data-id="{{l.id}}" data-x="{{l.x}}" data-y="{{l.y}}" data-w="8" data-h="11" style="left:{{l.x}}%;top:{{l.y}}%;width:8%;height:11%" tabindex="0">
-        <strong>{{l.code}}</strong><small>{{l.zone}}</small>{% if l.id in rack_links %}<span title="Poschodie a miesto">P{{rack_links[l.id].level}} / M{{rack_links[l.id].bay}}</span>{% endif %}<span>{{occupied[l.id]}}/{{l.capacity|int}} slotov</span>
+      {% set u=utilization[l.id] %}
+      <div class="map-node occupancy-{{u.state}} {% if can_edit %}draggable{% endif %}" data-kind="location" data-id="{{l.id}}" data-x="{{l.x}}" data-y="{{l.y}}" data-w="8" data-h="11" style="left:{{l.x}}%;top:{{l.y}}%;width:8%;height:11%" tabindex="0" title="{{l.code}} · {{u.label}} · {{u.occupied}} / {{u.capacity}} slotov ({{u.percent}} %)" aria-label="Pozícia {{l.code}}: {{u.label}}, {{u.percent}} percent obsadenosti">
+        <strong>{{l.code}}</strong><small>{{l.zone}}</small>{% if l.id in rack_links %}<span title="Poschodie a miesto">P{{rack_links[l.id].level}} / M{{rack_links[l.id].bay}}</span>{% endif %}<span class="occupancy-label">{{u.label}} · {{u.occupied}}/{{u.capacity}}</span><span class="occupancy-meter" aria-hidden="true"><i style="width:{{u.percent}}%"></i></span><span class="occupancy-percent">{{u.percent|int}} %</span>
         <a href="{{url_for('lookup',q=l.code)}}" title="Zobraziť zásoby pozície {{l.code}}">Zásoby ↗</a>
         {% if can_edit %}<a href="{{url_for('edit_location',lid=l.id,return_to='map')}}" title="Upraviť pozíciu {{l.code}}">Upraviť</a>{% endif %}
       </div>
     {% endfor %}
   </div>
-  <p class="muted">Mriežka: 1 % mapy. Polohy sa ukladajú po pustení myši. Pri presune regálu sa presunú aj označené skladové pozície, ktorých ľavý horný bod je vo vnútri regálu. Pozície môžeš presúvať aj samostatne. Mapa je schéma, nie geodetický plán; kapacita je počet skladových slotov.</p>
+  <p class="muted">Mriežka: 1 % mapy. Polohy sa ukladajú po pustení myši. Pri presune regálu sa presunú aj označené skladové pozície, ktorých ľavý horný bod je vo vnútri regálu. Pozície môžeš presúvať aj samostatne. Mapa je schéma, nie geodetický plán. Obsadenosť = počet aktívnych kombinácií SKU/šarža / kapacita v slotoch; blokovanie sa zobrazuje samostatne. Farby nezodpovedajú objemu ani hmotnosti.</p>
 </div>
 {% endif %}
 {% if can_edit and warehouses %}

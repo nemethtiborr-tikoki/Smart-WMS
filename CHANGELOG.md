@@ -1,3 +1,8 @@
+## 1.3.0 – 2026-12-01
+- Farebná obsadenosť na mape a pohľade na regál; päť jasných stavov a percentuálne indikátory.
+- Jednotný výpočet a súhrny pozícií; bez databázovej migrácie.
+- Testy stavov a ochrana historických dát.
+
 ## 1.1.6
 - Viditeľné tlačidlo upraviť pozíciu na stránke Lokácie.
 - Verifikácia verzovania v lište a na stránke Lokácie.
