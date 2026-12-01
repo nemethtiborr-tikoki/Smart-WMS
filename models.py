@@ -69,6 +69,21 @@ class RackSlot(Base):
     rack=relationship('MapObject')
     __table_args__=(UniqueConstraint('rack_id','level','bay',name='uq_rack_level_bay'),)
 
+class PutawayRule(Base):
+    """Warehouse/zone-level configuration. Adding this table preserves existing inventory."""
+    __tablename__='putaway_rules'
+    id=Column(Integer,primary_key=True)
+    warehouse_id=Column(Integer,ForeignKey('warehouses.id'),nullable=False)
+    zone=Column(String(80),nullable=False)
+    enabled=Column(Boolean,nullable=False,default=True)
+    prefer_same=Column(Boolean,nullable=False,default=True)
+    disallow_mixed=Column(Boolean,nullable=False,default=False)
+    preferred_min_level=Column(Integer,nullable=False,default=1)
+    preferred_max_level=Column(Integer,nullable=False,default=99)
+    priority=Column(Integer,nullable=False,default=50)
+    warehouse=relationship('Warehouse')
+    __table_args__=(UniqueConstraint('warehouse_id','zone',name='uq_putaway_rule_warehouse_zone'),)
+
 class Product(Base):
     __tablename__='products'
     id=Column(Integer,primary_key=True)

@@ -1,7 +1,7 @@
 """Atomic stock ledger. Quantities use the product's own unit; slot capacity is number of distinct SKU/lot rows."""
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import select, func
-from models import Stock, Movement, Location, Product, Audit, Count
+from models import Stock, Movement, Location, Product, Audit, Count, PutawayRule, RackSlot, RackLayout
 
 class StockError(ValueError): pass
 
@@ -73,19 +73,63 @@ def inventory(db,pid,lid,lot,actual,user_id):
     db.add(Audit(user_id=user_id,action='inventory',detail=f'p={pid}, loc={lid}, {old} -> {actual}'))
     return row
 
+def recommend_detailed(db, pid, *, lot='', warehouse_id=None, qty='1'):
+    """Rank feasible storage slots. Capacity is DISTINCT SKU/lot slots, not kg or pieces.
+
+    This is guidance only: final putaway is revalidated by process() under row locks.
+    Score is a deterministic heuristic, not routing or physical volume optimization.
+    """
+    amount(qty)
+    product=db.get(Product,int(pid))
+    if not product or not product.active: return []
+    lot=safe_lot(lot)
+    query=select(Location).where(Location.blocked.is_(False))
+    if warehouse_id is not None:query=query.where(Location.warehouse_id==int(warehouse_id))
+    locs=db.scalars(query.order_by(Location.warehouse_id,Location.code)).all()
+    if not locs:return []
+    stocks=db.scalars(select(Stock).where(Stock.qty>0)).all()
+    slots=db.scalars(select(RackSlot)).all()
+    layouts={r.rack_id:r for r in db.scalars(select(RackLayout))}
+    rules={(r.warehouse_id,r.zone.casefold()):r for r in db.scalars(select(PutawayRule).where(PutawayRule.enabled.is_(True)))}
+    by_location={}
+    for r in stocks:by_location.setdefault(r.location_id,[]).append(r)
+    slot_by_loc={s.location_id:s for s in slots}
+    results=[]
+    for loc in locs:
+        rows=by_location.get(loc.id,[])
+        occupied=len(rows)
+        exact=any(r.product_id==product.id and r.lot==lot for r in rows)
+        same_product=any(r.product_id==product.id for r in rows)
+        remaining=max(0,int(loc.capacity)-occupied)
+        if remaining==0 and not exact:continue
+        rule=rules.get((loc.warehouse_id,loc.zone.casefold()))
+        if rule and rule.disallow_mixed and any(r.product_id!=product.id for r in rows):continue
+        slot=slot_by_loc.get(loc.id)
+        if rule and slot and not (rule.preferred_min_level<=slot.level<=rule.preferred_max_level):continue
+        zone_match=bool(product.preferred_zone and product.preferred_zone.casefold()==loc.zone.casefold())
+        # Same exact SKU+lot is ideal because it does not consume another slot.
+        score=20+(35 if exact else 20 if same_product else 0)+(20 if zone_match else 0)
+        score+=round((remaining/max(1,int(loc.capacity)))*15)
+        if rule:
+            score+=round(rule.priority/10)
+            if not rule.prefer_same and same_product:score-=10
+        else:score+=5
+        # Comfortable access to lower shelves (soft preference; never invent heights).
+        if slot and slot.level<=2:score+=5
+        score=max(0,min(100,score))
+        reasons=[]
+        if exact:reasons.append('Rovnaká karta a šarža – bez nového slotu')
+        elif same_product:reasons.append('Rovnaká karta – nová šarža')
+        if zone_match:reasons.append('Preferovaná zóna')
+        if rule:reasons.append('Pravidlo zóny')
+        if slot:reasons.append(f'Regál: poschodie {slot.level}, miesto {slot.bay}')
+        if not reasons:reasons.append('Voľný skladový slot')
+        results.append({'score':score,'location':loc,'reason':'; '.join(reasons),
+                        'free_slots':remaining,'occupied_slots':occupied,'exact_lot':exact,
+                        'rack_level':slot.level if slot else None,
+                        'rack_bay':slot.bay if slot else None})
+    return sorted(results,key=lambda r:(-r['score'],r['location'].warehouse.code,r['location'].code))
+
 def recommend(db,pid):
-    p=db.get(Product,int(pid))
-    if not p: return []
-    locations=db.execute(select(Location).where(Location.blocked==False).order_by(Location.code)).scalars().all()
-    stocks=db.execute(select(Stock).where(Stock.qty>0)).scalars().all()
-    output=[]
-    for l in locations:
-        rows=[s for s in stocks if s.location_id==l.id]
-        free=float(l.capacity)-len(rows)
-        same=any(s.product_id==p.id for s in rows)
-        if free<=0 and not same: continue
-        zone_match=bool(p.preferred_zone and p.preferred_zone.lower()==l.zone.lower())
-        # Deterministic heuristic, not physical-distance routing.
-        score=(45 if same else 0)+(30 if zone_match else 0)+(min(max(free,0)/max(float(l.capacity),1),1)*20)+5
-        output.append((round(score,1),l,'Rovnaká karta na pozícii' if same else 'Voľné miesto'))
-    return sorted(output,key=lambda r:(-r[0],r[1].code))
+    """Backward-compatible interface used by v1.0 tests."""
+    return [(x['score'],x['location'],x['reason']) for x in recommend_detailed(db,pid)]

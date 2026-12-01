@@ -22,3 +22,10 @@
 
 
 SmartWMS v1.1.5: úprava skladov, objektov mapy a poschodia/miesta existujúcich pozícií bez zmeny ich ID.
+
+
+## 1.2.0 – Inteligentné zaskladňovanie
+- Odporúčanie pozície podľa typu a šarže, slotovej kapacity, skladovej zóny a poschodia regálu.
+- Konfigurovateľné pravidlá skladu a zóny (nová tabuľka putaway_rules).
+- Vytvorenie skladovej úlohy z odporúčania; príjem sa zaúčtuje až pri potvrdení.
+- Zachovanie existujúcich ID, skladových operácií a histórie.

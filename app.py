@@ -5,8 +5,8 @@ from flask import Flask, render_template, request, redirect, url_for, session, f
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
-from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, RackLayout, RackSlot, now
-from services import process, inventory, recommend, StockError, amount, safe_lot
+from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, RackLayout, RackSlot, PutawayRule, now
+from services import process, inventory, recommend, recommend_detailed, StockError, amount, safe_lot
 import qrcode
 import qrcode.image.svg
 
@@ -526,14 +526,67 @@ def operations():
     movements=g.db.execute(select(Movement).order_by(Movement.id.desc()).limit(60)).scalars().all()
     return render_template('operations.html',products=ps,locations=ls,movements=movements)
 
-@app.get('/putaway')
-@login_required
+@app.route('/putaway',methods=['GET','POST'])
+@roles('admin','manager','operator')
+@form_or_error
 def putaway():
     from flask import g
-    ps=g.db.execute(select(Product).where(Product.active==True).order_by(Product.name)).scalars().all()
+    if request.method=='POST':
+        if request.form.get('action')!='create_task':raise StockError('Neznáma operácia.')
+        pid=getint('product_id');dest_id=getint('dest_id')
+        qty=amount(request.form.get('qty',''))
+        lot=safe_lot(request.form.get('lot',''))
+        wh=getint('warehouse_id',False)
+        # Re-evaluate the exact chosen location. Recommendation is advisory;
+        # completion will apply definitive capacity validation under locks.
+        choices=recommend_detailed(g.db,pid,lot=lot,warehouse_id=wh,qty=qty)
+        if dest_id not in {x['location'].id for x in choices}:
+            raise StockError('Zvolená pozícia už nie je vhodná. Obnov odporúčania.')
+        g.db.add(Task(kind='receipt',product_id=pid,dest_id=dest_id,qty=qty,
+                      lot=lot,reference=(request.form.get('reference') or '')[:100]))
+        g.db.add(Audit(user_id=g.user.id,action='putaway.task',detail=f'produkt={pid}, pozicia={dest_id}, mnozstvo={qty}'))
+        g.db.commit()
+        flash('Zaskladňovacia úloha vytvorená. Zásoba sa zvýši až po vykonaní úlohy.','success')
+        return redirect(url_for('tasks'))
+    ps=g.db.scalars(select(Product).where(Product.active.is_(True)).order_by(Product.name)).all()
+    warehouses=g.db.scalars(select(Warehouse).order_by(Warehouse.code)).all()
     pid=request.args.get('p',type=int)
-    results=recommend(g.db,pid)[:20] if pid else []
-    return render_template('putaway.html',products=ps,pid=pid,results=results)
+    wh=request.args.get('w',type=int)
+    lot=safe_lot(request.args.get('lot',''))
+    qty=request.args.get('qty','1')
+    results=recommend_detailed(g.db,pid,lot=lot,warehouse_id=wh,qty=qty)[:30] if pid else []
+    return render_template('putaway.html',products=ps,warehouses=warehouses,pid=pid,
+                           warehouse_id=wh,lot=lot,qty=qty,results=results)
+
+@app.route('/putaway/rules',methods=['GET','POST'])
+@roles('admin','manager')
+@form_or_error
+def putaway_rules():
+    from flask import g
+    if request.method=='POST':
+        warehouse_id=getint('warehouse_id')
+        wh=g.db.get(Warehouse,warehouse_id)
+        if not wh:raise StockError('Sklad neexistuje.')
+        zone=(request.form.get('zone') or '').strip()[:80]
+        if not zone:raise StockError('Zadaj zónu.')
+        priority=getint('priority')
+        low=getint('min_level');high=getint('max_level')
+        if not 0<=priority<=100 or not 1<=low<=high<=99:
+            raise StockError('Priorita musí byť 0–100 a rozsah poschodí 1–99.')
+        entry=g.db.execute(select(PutawayRule).where(PutawayRule.warehouse_id==warehouse_id,PutawayRule.zone==zone)).scalar_one_or_none()
+        if entry is None:
+            entry=PutawayRule(warehouse_id=warehouse_id,zone=zone)
+            g.db.add(entry)
+        entry.priority=priority;entry.preferred_min_level=low;entry.preferred_max_level=high
+        entry.enabled=bool(request.form.get('enabled'))
+        entry.prefer_same=bool(request.form.get('prefer_same'))
+        entry.disallow_mixed=bool(request.form.get('disallow_mixed'))
+        g.db.add(Audit(user_id=g.user.id,action='putaway.rule',detail=f'sklad={warehouse_id}, zona={zone}'))
+        g.db.commit();flash('Pravidlo zaskladňovania uložené.','success')
+        return redirect(url_for('putaway_rules'))
+    wh=g.db.scalars(select(Warehouse).order_by(Warehouse.code)).all()
+    rules=g.db.scalars(select(PutawayRule).order_by(PutawayRule.warehouse_id,PutawayRule.zone)).all()
+    return render_template('putaway_rules.html',warehouses=wh,rules=rules)
 
 @app.route('/inventory',methods=['GET','POST'])
 @roles('admin','manager','operator')

@@ -1,1 +1,19 @@
-{% extends 'base.html' %}{% block heading %}Inteligentné zaskladnenie{% endblock %}{% block subtitle %}Pravidlové odporúčanie vhodnej pozície{% endblock %}{% block content %}<div class="panel"><form method="get" class="inline"><label>Skladová karta<select name="p" required><option value="">Vyber produkt</option>{% for p in products %}<option value="{{p.id}}" {% if pid==p.id %}selected{% endif %}>{{p.sku}} – {{p.name}}</option>{% endfor %}</select></label><button>Vyhodnotiť pozície</button></form></div>{% if pid %}<section class="panel"><h2>Odporúčania</h2><p class="muted">Skóre: rovnaká karta na pozícii (45 b), preferovaná zóna (30 b), voľné sloty (max. 20 b), základ (5 b). Ide o prvú heuristiku, nie optimalizáciu trasy.</p><table><tr><th>Skóre</th><th>Sklad</th><th>Pozícia</th><th>Zóna</th><th>Odôvodnenie</th><th>Akcia</th></tr>{% for score,l,reason in results %}<tr><td><strong>{{score}} / 100</strong></td><td>{{l.warehouse.code}}</td><td>{{l.code}}</td><td>{{l.zone}}</td><td>{{reason}}</td><td><a href="/operations">Príjem</a></td></tr>{% endfor %}</table></section>{% endif %}{% endblock %}
+{% extends 'base.html' %}
+{% block heading %}Inteligentné zaskladňovanie{% endblock %}
+{% block subtitle %}Odporúčanie pozície podľa slotovej kapacity, zóny, šarže a regálu{% endblock %}
+{% block content %}
+<section class="panel"><h2>Vyhľadať vhodné pozície</h2>
+<form method="get" class="cols">
+<label>Produkt<select name="p" required><option value="">Vyber skladovú kartu</option>{% for product in products %}<option value="{{product.id}}" {% if pid==product.id %}selected{% endif %}>{{product.sku}} – {{product.name}}</option>{% endfor %}</select></label>
+<label>Sklad<select name="w"><option value="">Všetky sklady</option>{% for wh in warehouses %}<option value="{{wh.id}}" {% if warehouse_id==wh.id %}selected{% endif %}>{{wh.code}} – {{wh.name}}</option>{% endfor %}</select></label>
+<label>Množstvo (v jednotke produktu)<input type="number" name="qty" min="0.001" step="0.001" required value="{{qty}}"></label>
+<label>Šarža / LOT<input name="lot" value="{{lot}}" maxlength="100"></label>
+<div><button type="submit">Vyhodnotiť pozície</button></div>
+</form><p class="muted">Kapacita je počet jedinečných kombinácií skladová karta + šarža (slotov), nie hmotnosť ani rozmery. Množstvo sa zapisuje až pri vykonaní skladovej úlohy.</p>
+{% if me.role in ['admin','manager'] %}<a href="{{url_for('putaway_rules')}}">Nastaviť pravidlá zaskladňovania</a>{% endif %}</section>
+{% if pid %}<section class="panel"><h2>Odporúčané pozície</h2>
+{% if results %}<div class="table-scroll"><table><tr><th>Skóre</th><th>Sklad</th><th>Pozícia</th><th>Zóna</th><th>Obsadené / kapacita</th><th>Poschodie</th><th>Dôvod</th><th>Akcia</th></tr>
+{% for r in results %}<tr><td><strong>{{r.score}}/100</strong></td><td>{{r.location.warehouse.code}}</td><td><strong>{{r.location.code}}</strong></td><td>{{r.location.zone}}</td><td>{{r.occupied_slots}} / {{fmt(r.location.capacity)}}</td><td>{{r.rack_level or '–'}}</td><td>{{r.reason}}</td><td>
+<form method="post"><input type="hidden" name="_csrf" value="{{csrf}}"><input type="hidden" name="action" value="create_task"><input type="hidden" name="product_id" value="{{pid}}"><input type="hidden" name="dest_id" value="{{r.location.id}}"><input type="hidden" name="warehouse_id" value="{{warehouse_id or ''}}"><input type="hidden" name="qty" value="{{qty}}"><input type="hidden" name="lot" value="{{lot}}"><input type="hidden" name="reference" value="PUTAWAY"><button class="mini">Vytvoriť úlohu</button></form></td></tr>{% endfor %}
+</table></div>{% else %}<p>Pre zadaný produkt nie je dostupná vhodná pozícia. Skontroluj blokované pozície, pravidlá a kapacitu.</p>{% endif %}</section>{% endif %}
+{% endblock %}
