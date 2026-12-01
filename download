@@ -1,8 +1,2 @@
-.env
-*.sqlite3
-*.sqlite
-__pycache__/
-.pytest_cache/
-.venv/
-*.pyc
-*.zip
+# Created by pytest automatically.
+*

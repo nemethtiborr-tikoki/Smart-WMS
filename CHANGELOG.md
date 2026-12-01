@@ -1,3 +1,8 @@
+## 1.1.6
+- Viditeľné tlačidlo upraviť pozíciu na stránke Lokácie.
+- Verifikácia verzovania v lište a na stránke Lokácie.
+- Bez databázovej migrácie.
+
 ## v1.1.4 – Hierarchické regály
 - Pohľad na regál spredu a poschodia/miesta.
 - Nastavenie počtu poschodí a miest; generovanie skladových pozícií a QR.
