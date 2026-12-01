@@ -185,6 +185,26 @@ def locations():
     occupied={l.id:len([s for s in stocks if s.location_id==l.id]) for l in ls}
     return render_template('locations.html',warehouses=wh,locations=ls,occupied=occupied)
 
+@app.route('/warehouses/<int:wid>/edit', methods=['GET', 'POST'])
+@roles('admin','manager')
+@form_or_error
+def edit_warehouse(wid):
+    from flask import g
+    warehouse=g.db.get(Warehouse,wid)
+    if warehouse is None:abort(404)
+    if request.method=='POST':
+        code=request.form.get('code','').strip().upper()
+        name=request.form.get('name','').strip()
+        if not (1<=len(code)<=40 and 1<=len(name)<=160):raise StockError('Zadaj platný kód a názov skladu.')
+        if g.db.scalar(select(Warehouse.id).where(Warehouse.code==code,Warehouse.id!=wid)) is not None:
+            raise StockError('Kód skladu už existuje.')
+        old=f'{warehouse.code} / {warehouse.name}'
+        warehouse.code=code; warehouse.name=name
+        g.db.add(Audit(user_id=g.user.id,action='warehouse.edit',detail=f'id={wid};pred={old};po={code} / {name}'))
+        g.db.commit();flash('Sklad bol upravený.','success')
+        return redirect(url_for('locations'))
+    return render_template('edit_warehouse.html',warehouse=warehouse)
+
 @app.route('/locations/<int:lid>/edit', methods=['GET', 'POST'])
 @roles('admin', 'manager')
 @form_or_error
@@ -206,6 +226,8 @@ def edit_location(lid):
         x = int(request.form.get('x', ''))
         y = int(request.form.get('y', ''))
         map_geometry(x, y, 8, 11)
+        if (x != loc.x or y != loc.y) and g.db.scalar(select(RackSlot.id).where(RackSlot.location_id == loc.id)) is not None:
+            raise StockError('Pozícia patrí do regálu. Jej umiestnenie zmeň cez detail regálu (poschodie/miesto).')
         occupied = g.db.scalar(select(func.count(Stock.id)).where(Stock.location_id == loc.id, Stock.qty > 0)) or 0
         if capacity < occupied:
             raise StockError(f'Kapacita nesmie byť nižšia ako počet obsadených slotov ({occupied}).')
@@ -271,6 +293,37 @@ def map_create_object():
     g.db.commit()
     flash('Objekt mapy pridaný. Môžeš ho presúvať myšou.','success')
     return redirect(url_for('warehouse_map',w=wid))
+
+@app.route('/map/objects/<int:oid>/edit',methods=['GET','POST'])
+@roles('admin','manager')
+@form_or_error
+def edit_map_object(oid):
+    from flask import g
+    obj=g.db.get(MapObject,oid)
+    if obj is None:abort(404)
+    if request.method=='POST':
+        code=request.form.get('code','').strip().upper()
+        if not (1<=len(code)<=80):raise StockError('Zadaj platné označenie objektu.')
+        if g.db.scalar(select(MapObject.id).where(MapObject.warehouse_id==obj.warehouse_id,MapObject.code==code,MapObject.id!=oid)) is not None:
+            raise StockError('Označenie objektu už existuje.')
+        x,y,w,h=[int(request.form[k]) for k in ('x','y','width','height')]
+        map_geometry(x,y,w,h)
+        old=f'{obj.code} / {obj.x},{obj.y} / {obj.width}x{obj.height}'
+        # Zachovaj typ aj ID objektu: regál môže mať priradené pozície.
+        dx,dy=x-obj.x,y-obj.y
+        if obj.kind=='rack' and (dx or dy):
+            bound=g.db.execute(select(RackSlot.location_id).where(RackSlot.rack_id==oid)).scalars().all()
+            if bound:
+                linked=g.db.execute(select(Location).where(Location.id.in_(bound)).with_for_update()).scalars().all()
+                for loc in linked:
+                    nx,ny=loc.x+dx,loc.y+dy
+                    map_geometry(nx,ny,8,11)
+                    loc.x=nx;loc.y=ny
+        obj.code=code;obj.x=x;obj.y=y;obj.width=w;obj.height=h
+        g.db.add(Audit(user_id=g.user.id,action='map.object.edit',detail=f'id={oid};pred={old};po={code} / {x},{y} / {w}x{h}'))
+        g.db.commit();flash('Objekt mapy bol upravený.','success')
+        return redirect(url_for('warehouse_map',w=obj.warehouse_id))
+    return render_template('edit_map_object.html',obj=obj)
 
 @app.post('/map/move')
 @roles('admin','manager')
@@ -423,6 +476,27 @@ def rack_assign(rid):
     g.db.add(RackSlot(rack_id=rid,location_id=lid,level=level,bay=bay))
     g.db.add(Audit(user_id=g.user.id,action='rack.assign',detail=f'rack={rid};location={lid};level={level};bay={bay}'))
     g.db.commit();flash('Existujúca pozícia bola priradená bez zmeny zásob.','success')
+    return redirect(url_for('rack_detail',rid=rid))
+
+@app.post('/racks/<int:rid>/slot/<int:lid>/edit')
+@roles('admin','manager')
+@form_or_error
+def edit_rack_slot(rid,lid):
+    from flask import g
+    rack=g.db.get(MapObject,rid);layout=g.db.get(RackLayout,rid)
+    slot=g.db.scalar(select(RackSlot).where(RackSlot.rack_id==rid,RackSlot.location_id==lid).with_for_update())
+    if rack is None or rack.kind!='rack' or layout is None or slot is None:abort(404)
+    level=getint('level');bay=getint('bay')
+    if not (1<=level<=layout.levels and 1<=bay<=layout.bays):raise StockError('Pozícia je mimo rozloženia regálu.')
+    duplicate=g.db.scalar(select(RackSlot.id).where(RackSlot.rack_id==rid,RackSlot.level==level,RackSlot.bay==bay,RackSlot.id!=slot.id))
+    if duplicate is not None:raise StockError('Cieľové miesto je už obsadené.')
+    loc=g.db.get(Location,lid)
+    x,y=rack_slot_coordinates(rack,level,bay,layout.levels,layout.bays)
+    map_geometry(x,y,8,11)
+    old=f'{slot.level}-{slot.bay}'
+    slot.level=level;slot.bay=bay;loc.x=x;loc.y=y
+    g.db.add(Audit(user_id=g.user.id,action='rack.slot.edit',detail=f'rack={rid};location={lid};pred={old};po={level}-{bay}'))
+    g.db.commit();flash('Umiestnenie pozície v regáli bolo upravené.','success')
     return redirect(url_for('rack_detail',rid=rid))
 
 @app.post('/racks/<int:rid>/unassign/<int:lid>')

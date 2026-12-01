@@ -14,3 +14,6 @@
 - Audit zmeny.
 - Opravená šablóna mapy v1.1.2 je súčasťou balíka.
 - Bez databázovej migrácie.
+
+
+SmartWMS v1.1.5: úprava skladov, objektov mapy a poschodia/miesta existujúcich pozícií bez zmeny ich ID.

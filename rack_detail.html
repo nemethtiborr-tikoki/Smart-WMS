@@ -27,6 +27,7 @@
                 <span>{{ stock_by_location.get(assignment.location_id,[])|length }} aktívnych skladových záznamov</span>
                 <div class="rack-actions"><a href="{{url_for('lookup',q=assignment.location.code)}}">Zásoby</a> · <a href="{{url_for('label',kind='location',oid=assignment.location_id)}}" target="_blank">QR</a>
                 {% if can_edit %}· <a href="{{url_for('edit_location',lid=assignment.location_id)}}">Upraviť</a>{% endif %}</div>
+                {% if can_edit %}<details><summary>Premiestniť na iné poschodie/miesto</summary><form method="post" action="{{url_for('edit_rack_slot',rid=rack.id,lid=assignment.location_id)}}"><input type="hidden" name="_csrf" value="{{csrf}}"><label>Poschodie<input type="number" name="level" min="1" max="{{levels}}" value="{{level}}" required></label><label>Miesto zľava<input type="number" name="bay" min="1" max="{{bays}}" value="{{bay}}" required></label><button class="mini" type="submit">Uložiť miesto</button></form></details>{% endif %}
                 {% if can_edit %}<form method="post" action="{{url_for('rack_unassign',rid=rack.id,lid=assignment.location_id)}}" onsubmit="return confirm('Odpojiť pozíciu od regálu? Zásoby sa nezmenia.')"><input type="hidden" name="_csrf" value="{{csrf}}"><button class="mini outline" type="submit">Odpojiť</button></form>{% endif %}
               {% else %}<span>Voľné miesto</span>{% endif %}
             </div>

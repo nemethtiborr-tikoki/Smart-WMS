@@ -44,7 +44,7 @@
   </section>
   <section class="panel"><h2>Objekty mapy</h2>
     <div class="table-scroll"><table><thead><tr><th>Objekt</th><th>Typ</th><th>Poloha</th><th></th></tr></thead><tbody>
-      {% for obj in objects %}<tr><td>{{obj.code}}</td><td>{{obj.kind}}</td><td>{{obj.x}}, {{obj.y}}</td><td><form method="post" action="{{url_for('map_delete_object',oid=obj.id)}}" onsubmit="return confirm('Odstrániť grafický objekt? Skladové pozície a zásoby zostanú zachované.')"><input type="hidden" name="_csrf" value="{{csrf}}"><button class="mini secondary">Odstrániť</button></form></td></tr>{% else %}<tr><td colspan="4">Zatiaľ žiadne grafické objekty</td></tr>{% endfor %}
+      {% for obj in objects %}<tr><td>{{obj.code}}</td><td>{{obj.kind}}</td><td>{{obj.x}}, {{obj.y}}</td><td><a class="mini secondary" href="{{url_for('edit_map_object',oid=obj.id)}}">Upraviť</a> <form method="post" action="{{url_for('map_delete_object',oid=obj.id)}}" onsubmit="return confirm('Odstrániť grafický objekt? Skladové pozície a zásoby zostanú zachované.')"><input type="hidden" name="_csrf" value="{{csrf}}"><button class="mini secondary">Odstrániť</button></form></td></tr>{% else %}<tr><td colspan="4">Zatiaľ žiadne grafické objekty</td></tr>{% endfor %}
     </tbody></table></div>
     <p class="muted">Skladové pozície vytvoríš cez <a href="{{url_for('locations')}}">Lokácie</a>. Otvor regál na mape a nastav jeho poschodia a pozície. Existujúce skladové karty a zásoby zostávajú naviazané na ID pozície.</p>
   </section>
