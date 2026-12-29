@@ -7,13 +7,13 @@
 <label>Sklad<select name="warehouse_id" required>{% for w in warehouses %}<option value="{{w.id}}">{{w.code}} – {{w.name}}</option>{% endfor %}</select></label>
 <label>Zóna<input name="zone" required maxlength="80" placeholder="Napr. A"></label>
 <label>Priorita 0–100<input name="priority" type="number" min="0" max="100" value="50" required></label>
-<label>Minimálne poschodie<input name="min_level" type="number" min="1" max="99" value="1" required></label>
-<label>Maximálne poschodie<input name="max_level" type="number" min="1" max="99" value="99" required></label>
+<label>Minimálne poschodie<input name="min_level" type="number" min="0" max="99" value="0" required></label>
+<label>Maximálne poschodie<input name="max_level" type="number" min="0" max="99" value="99" required></label>
 <label><input name="enabled" type="checkbox" checked> Pravidlo zapnuté</label>
 <label><input name="prefer_same" type="checkbox" checked> Preferovať rovnaký produkt</label>
 <label><input name="disallow_mixed" type="checkbox"> Zakázať miešanie rozdielnych produktov na pozícii</label>
 <div><button>Uložiť pravidlo</button></div></form>
-<p class="muted">Opätovné uloženie rovnakej kombinácie sklad + zóna aktualizuje existujúce pravidlo. Rozsah poschodí sa kontroluje iba na pozíciách priradených regálu. Pravidlá sú návrhové; fyzické skladové operácie vyžadujú potvrdenie.</p></section>
+<p class="muted">Opätovné uloženie rovnakej kombinácie sklad + zóna aktualizuje existujúce pravidlo. 0 = prízemie. Rozsah poschodí sa kontroluje na všetkých pozíciách so zaznamenaným poschodím. Pravidlá sú návrhové; fyzické skladové operácie vyžadujú potvrdenie.</p></section>
 <section class="panel"><h2>Evidované pravidlá</h2><div class="table-scroll"><table><tr><th>Sklad</th><th>Zóna</th><th>Priorita</th><th>Poschodia</th><th>Rovnaký produkt</th><th>Miešanie</th><th>Stav</th></tr>
 {% for r in rules %}<tr><td>{{r.warehouse.code}}</td><td>{{r.zone}}</td><td>{{r.priority}}</td><td>{{r.preferred_min_level}}–{{r.preferred_max_level}}</td><td>{{'Áno' if r.prefer_same else 'Nie'}}</td><td>{{'Zakázané' if r.disallow_mixed else 'Povolené'}}</td><td>{{'Aktívne' if r.enabled else 'Vypnuté'}}</td></tr>{% endfor %}
 </table></div></section>{% endblock %}

@@ -1,6 +1,6 @@
 {% extends 'base.html' %}
 {% block heading %}Upraviť skladovú pozíciu{% endblock %}
-{% block subtitle %}{{ loc.warehouse.code }} – {{ loc.code }} · SmartWMS v1.3.2{% endblock %}
+{% block subtitle %}{{ loc.warehouse.code }} – {{ loc.code }} · SmartWMS v{{version}}{% endblock %}
 {% block content %}
 <section class="panel">
   <h2>Údaje skladovej pozície</h2>
@@ -15,8 +15,8 @@
     <p class="muted">Pri pozícii priradenej k regálu sa skontroluje existencia poschodia a dostupnosť rovnakého miesta. Ak je obsadené, presun dokonči cez detail regálu.</p>
     <label>Kapacita (počet slotov SKU/šarža)<input type="number" name="capacity" value="{{ loc.capacity | int }}" min="{{ [occupied,1] | max }}" step="1" required></label>
     <div class="two">
-      <label>Poloha X (% mapy)<input type="number" name="x" value="{{ loc.x }}" min="0" max="92" step="1" required></label>
-      <label>Poloha Y (% mapy)<input type="number" name="y" value="{{ loc.y }}" min="0" max="89" step="1" required></label>
+      <label>Poloha X (% mapy)<input type="number" name="x" value="{{ [loc.x,92]|min }}" min="0" max="92" step="1" required></label>
+      <label>Poloha Y (% mapy)<input type="number" name="y" value="{{ [loc.y,89]|min }}" min="0" max="89" step="1" required></label>
     </div>
     <h3>Fyzické rozmery paletovej pozície</h3>
     <div class="two">
