@@ -1,3 +1,15 @@
+## 1.3.3 – Opravy a zabezpečenie
+- Opravené prekročenie kapacity cez riadok zásoby s nulovým množstvom.
+- Pravidlá zón povoľujú poschodie 0 a platia aj mimo regálov.
+- Z blokovanej pozície sa dá vybrať tovar a robiť inventúra.
+- Kontrola rozmerov palety pri úlohách presunu; voliteľne pri priamych operáciách.
+- Priame operácie neprijmú korekčné pohyby z upraveného formulára.
+- Skener a mapa otvárajú správnu pozíciu aj pri rovnakom kóde vo viacerých skladoch.
+- Rola Čitateľ vidí Karty a Lokácie iba na čítanie.
+- Zrušenie úlohy v zozname, slovenské stavy a typy úloh.
+- Deaktivácia účtu, zmena roly a hesla; limit neúspešných prihlásení.
+- Zjednotené číslo verzie, verzia aj v /health; skutočné rozmery v pohľade na regál.
+
 ## 1.3.2 – Poschodia pri tvorbe a editovaní lokácií
 - Výber poschodia 0–20 priamo na stránke Lokácie.
 - Trvalé uloženie samostatných lokácií, synchronizácia s regálmi.

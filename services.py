@@ -1,7 +1,7 @@
 """Atomic stock ledger. Quantities use the product's own unit; slot capacity is number of distinct SKU/lot rows."""
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import select, func
-from models import Stock, Movement, Location, Product, Audit, Count, PutawayRule, RackSlot, RackLayout, LocationDimensions
+from models import Stock, Movement, Location, Product, Audit, Count, PutawayRule, RackSlot, RackLayout, LocationDimensions, LocationFloor
 
 class StockError(ValueError): pass
 
@@ -14,23 +14,25 @@ def amount(value, positive=True):
 
 def safe_lot(v): return (v or '').strip()[:100]
 
-def lock_locations(db, ids):
+def lock_locations(db, ids, incoming=()):
+    """Lock rows in a fixed order. Blocked positions refuse only incoming goods."""
     for lid in sorted({i for i in ids if i is not None}):
         loc=db.execute(select(Location).where(Location.id==lid).with_for_update()).scalar_one_or_none()
         if not loc: raise StockError('Skladová pozícia neexistuje.')
-        if loc.blocked: raise StockError(f'Pozícia {loc.code} je blokovaná.')
+        if loc.blocked and lid in incoming: raise StockError(f'Pozícia {loc.code} je blokovaná, nedá sa na ňu prijímať.')
 
 def stock_row(db,pid,lid,lot):
     return db.execute(select(Stock).where(Stock.product_id==pid,Stock.location_id==lid,Stock.lot==lot).with_for_update()).scalar_one_or_none()
 
-def can_fit(db,lid,pid,lot):
+def can_fit(db,lid,pid,lot,allow_blocked=False):
     loc=db.get(Location,lid)
-    if loc.blocked: raise StockError('Pozícia je blokovaná.')
+    if loc.blocked and not allow_blocked: raise StockError('Pozícia je blokovaná.')
     existing=stock_row(db,pid,lid,lot)
-    if existing: return existing
+    # A row with zero quantity no longer holds a slot, so capacity must be checked again.
+    if existing and existing.qty>0: return existing
     used=db.execute(select(func.count(Stock.id)).where(Stock.location_id==lid,Stock.qty>0)).scalar_one()
     if used>=loc.capacity: raise StockError('Pozícia nemá voľný skladový slot.')
-    return None
+    return existing
 
 def process(db,kind,pid,qty,user_id,source_id=None,dest_id=None,lot='',reference='',note=''):
     qty=amount(qty)
@@ -41,13 +43,13 @@ def process(db,kind,pid,qty,user_id,source_id=None,dest_id=None,lot='',reference
     if kind in ('issue','adjust_out') and source_id is None: raise StockError('Vyber zdrojovú pozíciu.')
     if kind in ('receipt','adjust_in') and dest_id is None: raise StockError('Vyber cieľovú pozíciu.')
     if kind=='transfer' and (not source_id or not dest_id or source_id==dest_id): raise StockError('Pre presun vyber dve rôzne pozície.')
-    lock_locations(db,[source_id,dest_id])
+    lock_locations(db,[source_id,dest_id],incoming=() if kind=='adjust_in' else (dest_id,))
     if source_id is not None:
         src=stock_row(db,int(pid),int(source_id),lot)
         if not src or src.qty-src.reserved<qty: raise StockError('Na zdrojovej pozícii nie je dostatok voľnej zásoby.')
         src.qty-=qty
     if dest_id is not None:
-        dst=can_fit(db,int(dest_id),int(pid),lot)
+        dst=can_fit(db,int(dest_id),int(pid),lot,allow_blocked=kind=='adjust_in')
         if dst: dst.qty+=qty
         else: db.add(Stock(product_id=int(pid),location_id=int(dest_id),lot=lot,qty=qty,reserved=0))
     movement=Movement(kind=kind,product_id=int(pid),qty=qty,lot=lot,source_id=source_id,dest_id=dest_id,reference=(reference or '')[:100],note=(note or '')[:2000],user_id=user_id)
@@ -104,7 +106,7 @@ def recommend_detailed(db, pid, *, lot='', warehouse_id=None, qty='1', pallet_he
     product=db.get(Product,int(pid))
     if not product or not product.active: return []
     lot=safe_lot(lot)
-    query=select(Location).where(Location.blocked.is_(False))
+    query=select(Location).where(Location.blocked.is_(False))  # no new goods on blocked positions
     if warehouse_id is not None:query=query.where(Location.warehouse_id==int(warehouse_id))
     locs=db.scalars(query.order_by(Location.warehouse_id,Location.code)).all()
     if not locs:return []
@@ -115,6 +117,7 @@ def recommend_detailed(db, pid, *, lot='', warehouse_id=None, qty='1', pallet_he
     by_location={}
     for r in stocks:by_location.setdefault(r.location_id,[]).append(r)
     slot_by_loc={s.location_id:s for s in slots}
+    floors={f.location_id:f.level for f in db.scalars(select(LocationFloor))}
     results=[]
     for loc in locs:
         if pallet_height_cm is not None and not location_fits_pallet(db,loc.id,height_cm=pallet_height_cm,width_cm=pallet_width_cm,depth_cm=pallet_depth_cm):
@@ -128,7 +131,8 @@ def recommend_detailed(db, pid, *, lot='', warehouse_id=None, qty='1', pallet_he
         rule=rules.get((loc.warehouse_id,loc.zone.casefold()))
         if rule and rule.disallow_mixed and any(r.product_id!=product.id for r in rows):continue
         slot=slot_by_loc.get(loc.id)
-        if rule and slot and not (rule.preferred_min_level<=slot.level<=rule.preferred_max_level):continue
+        level=slot.level if slot else floors.get(loc.id)  # None = floor never recorded
+        if rule and level is not None and not (rule.preferred_min_level<=level<=rule.preferred_max_level):continue
         zone_match=bool(product.preferred_zone and product.preferred_zone.casefold()==loc.zone.casefold())
         # Same exact SKU+lot is ideal because it does not consume another slot.
         score=20+(35 if exact else 20 if same_product else 0)+(20 if zone_match else 0)
@@ -138,7 +142,7 @@ def recommend_detailed(db, pid, *, lot='', warehouse_id=None, qty='1', pallet_he
             if not rule.prefer_same and same_product:score-=10
         else:score+=5
         # Comfortable access to lower shelves (soft preference; never invent heights).
-        if slot and slot.level<=2:score+=5
+        if level is not None and level<=2:score+=5
         score=max(0,min(100,score))
         reasons=[]
         if exact:reasons.append('Rovnaká karta a šarža – bez nového slotu')
@@ -156,7 +160,7 @@ def recommend_detailed(db, pid, *, lot='', warehouse_id=None, qty='1', pallet_he
         if not reasons:reasons.append('Voľný skladový slot')
         results.append({'score':score,'location':loc,'reason':'; '.join(reasons),
                         'free_slots':remaining,'occupied_slots':occupied,'exact_lot':exact,
-                        'rack_level':slot.level if slot else None,
+                        'rack_level':level,
                         'rack_bay':slot.bay if slot else None,
                         'dimensions':db.get(LocationDimensions,loc.id)})
     return sorted(results,key=lambda r:(-r['score'],r['location'].warehouse.code,r['location'].code))

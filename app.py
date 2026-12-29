@@ -1,11 +1,12 @@
-import os, secrets, io, base64
+import os, secrets, io, base64, hmac, hashlib, time
+from datetime import timedelta
 from functools import wraps
 from decimal import Decimal
 from flask import Flask, render_template, request, redirect, url_for, session, flash, abort, Response, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
-from sqlalchemy import select, func
-from sqlalchemy.exc import IntegrityError
-from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, RackLayout, RackSlot, LocationFloor, PutawayRule, LocationDimensions, TaskPallet, now
+from sqlalchemy import select, func, delete
+from sqlalchemy.exc import IntegrityError, DatabaseError
+from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, RackLayout, RackSlot, LocationFloor, PutawayRule, LocationDimensions, TaskPallet, LoginAttempt, now
 from services import process, inventory, recommend, recommend_detailed, StockError, amount, safe_lot, pallet_dimension, location_fits_pallet
 from occupancy import warehouse_occupancy, location_utilization
 import qrcode
@@ -13,17 +14,32 @@ import qrcode.image.svg
 from reportlab.graphics.barcode import createBarcodeDrawing
 from reportlab.graphics import renderSVG
 
+APP_VERSION='1.3.3'
+LOGIN_LIMIT=10
+LOGIN_WINDOW=timedelta(minutes=15)
+
 app=Flask(__name__)
 app.config['SECRET_KEY']=os.getenv('SECRET_KEY') or (secrets.token_urlsafe(32) if os.getenv('APP_ENV')!='production' else None)
 if not app.config['SECRET_KEY']: raise RuntimeError('Set SECRET_KEY on production')
 app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax',SESSION_COOKIE_SECURE=os.getenv('APP_ENV')=='production',MAX_CONTENT_LENGTH=2*1024*1024)
-Base.metadata.create_all(engine) # Fresh install. Later schema changes require Alembic migrations.
+# Creates missing tables only. Changes to existing tables require Alembic migrations.
+try:
+    Base.metadata.create_all(engine)
+except DatabaseError: # both web workers may try to create a new table at the same moment
+    time.sleep(2)
+    Base.metadata.create_all(engine)
+
+def password_version(user):
+    return hmac.new(app.config['SECRET_KEY'].encode(),user.password_hash.encode(),hashlib.sha256).hexdigest()[:16]
 
 @app.before_request
 def context():
     from flask import g
     g.db=Session()
     g.user=g.db.get(User,session.get('uid')) if session.get('uid') else None
+    # A password change ends all older sessions of that account.
+    if g.user and not secrets.compare_digest(session.get('pv',''),password_version(g.user)):
+        session.pop('uid',None);g.user=None
     if request.method in ('POST','PUT','PATCH','DELETE'):
         if not session.get('csrf') or not secrets.compare_digest(request.form.get('_csrf',''),session['csrf']): abort(400,'Neplatný bezpečnostný token.')
     if 'csrf' not in session: session['csrf']=secrets.token_urlsafe(24)
@@ -38,7 +54,8 @@ def close(exception=None):
 @app.context_processor
 def inject():
     from flask import g
-    return {'me':getattr(g,'user',None),'csrf':session.get('csrf',''),'app_name':'SmartWMS','fmt':lambda v: f'{v:,.3f}'.replace(',',' ').replace('.',',') if v is not None else '–'}
+    user=getattr(g,'user',None)
+    return {'me':user,'version':APP_VERSION,'can_write':bool(user and user.role in ('admin','manager','operator')),'csrf':session.get('csrf',''),'app_name':'SmartWMS','fmt':lambda v: f'{v:,.3f}'.replace(',',' ').replace('.',',') if v is not None else '–'}
 
 def login_required(fn):
     @wraps(fn)
@@ -86,7 +103,7 @@ def form_or_error(fn):
 def health():
     from flask import g
     g.db.execute(select(func.count(User.id))).scalar_one()
-    return jsonify(ok=True)
+    return jsonify(ok=True,version=APP_VERSION)
 
 @app.route('/setup',methods=['GET','POST'])
 def setup():
@@ -110,10 +127,20 @@ def login():
     from flask import g
     if g.db.scalar(select(func.count(User.id)))==0: return redirect(url_for('setup'))
     if request.method=='POST':
-        user=g.db.scalar(select(User).where(User.username==request.form.get('username','')))
+        username=request.form.get('username','')[:80]
+        key=username.strip().lower()
+        g.db.execute(delete(LoginAttempt).where(LoginAttempt.created_at<now()-LOGIN_WINDOW))
+        failed=g.db.scalar(select(func.count(LoginAttempt.id)).where(LoginAttempt.username==key))
+        if failed>=LOGIN_LIMIT:
+            g.db.commit()
+            flash('Príliš veľa neúspešných pokusov. Skús to znova o 15 minút.','error')
+            return render_template('login.html')
+        user=g.db.scalar(select(User).where(User.username==username))
         if user and user.active and check_password_hash(user.password_hash,request.form.get('password','')):
-            session.clear();session['uid']=user.id;session['csrf']=secrets.token_urlsafe(24)
+            g.db.execute(delete(LoginAttempt).where(LoginAttempt.username==key));g.db.commit()
+            session.clear();session['uid']=user.id;session['pv']=password_version(user);session['csrf']=secrets.token_urlsafe(24)
             return redirect(url_for('dashboard'))
+        g.db.add(LoginAttempt(username=key));g.db.commit()
         flash('Nesprávne prihlasovacie údaje.','error')
     return render_template('login.html')
 
@@ -133,11 +160,12 @@ def dashboard():
     return render_template('dashboard.html',products=rows,totals=total,low=low,recent=recent,stock_count=len(stocks))
 
 @app.route('/products',methods=['GET','POST'])
-@roles('admin','manager','operator')
+@roles('admin','manager','operator','viewer')
 @form_or_error
 def products():
     from flask import g
     if request.method=='POST':
+        if g.user.role=='viewer':abort(403)
         sku=request.form.get('sku','').strip().upper();name=request.form.get('name','').strip()
         unit=request.form.get('unit','ks')
         if not sku or not name or len(sku)>80 or len(name)>200:raise StockError('Zadaj platný kód a názov.')
@@ -199,7 +227,7 @@ def change_location_floor(db, loc, new_level):
     else:floor.level=new_level
 
 @app.route('/locations',methods=['GET','POST'])
-@roles('admin','manager','operator')
+@roles('admin','manager','operator','viewer')
 @form_or_error
 def locations():
     from flask import g
@@ -212,7 +240,7 @@ def locations():
             g.db.add(Warehouse(code=code[:40],name=name[:160]))
         else:
             x,y=int(request.form.get('x','0')),int(request.form.get('y','0'))
-            if x<0 or y<0 or x>99 or y>99:raise StockError('Súradnice mapy musia byť 0–99.')
+            if not (0<=x<=92 and 0<=y<=89):raise StockError('Súradnice mapy musia byť X 0–92 a Y 0–89.')
             l=Location(warehouse_id=getint('warehouse_id'),code=code[:80],zone=request.form.get('zone','Všeobecná')[:80],capacity=amount(request.form.get('capacity','20')),x=x,y=y,width=1,height=1)
             g.db.add(l);g.db.flush()
             floor=parse_floor_level(request.form.get('floor_level','0'))
@@ -591,7 +619,12 @@ def operations():
     from flask import g
     if request.method=='POST':
         kind=request.form.get('kind')
+        if kind not in ('receipt','issue','transfer'):raise StockError('Neplatný typ pohybu.')
         src=getint('source_id',False);dst=getint('dest_id',False);pid=getint('product_id')
+        height=request.form.get('pallet_height_cm','').strip()
+        if height and kind!='issue':
+            if not location_fits_pallet(g.db,dst,height_cm=pallet_dimension(height,'Výška palety'),width_cm=pallet_dimension(request.form.get('pallet_width_cm') or '80','Šírka palety'),depth_cm=pallet_dimension(request.form.get('pallet_depth_cm') or '120','Hĺbka palety')):
+                raise StockError('Paleta sa do cieľovej pozície nezmestí alebo chýba nastavená maximálna výška.')
         process(g.db,kind,pid,request.form.get('qty',''),g.user.id,src,dst,request.form.get('lot',''),request.form.get('reference',''),request.form.get('note',''))
         g.db.commit();flash('Skladový pohyb uložený.','success');return redirect(url_for('operations'))
     ps=g.db.execute(select(Product).where(Product.active==True).order_by(Product.name)).scalars().all()
@@ -652,8 +685,8 @@ def putaway_rules():
         if not zone:raise StockError('Zadaj zónu.')
         priority=getint('priority')
         low=getint('min_level');high=getint('max_level')
-        if not 0<=priority<=100 or not 1<=low<=high<=99:
-            raise StockError('Priorita musí byť 0–100 a rozsah poschodí 1–99.')
+        if not 0<=priority<=100 or not 0<=low<=high<=99:
+            raise StockError('Priorita musí byť 0–100 a rozsah poschodí 0–99.')
         entry=g.db.execute(select(PutawayRule).where(PutawayRule.warehouse_id==warehouse_id,PutawayRule.zone==zone)).scalar_one_or_none()
         if entry is None:
             entry=PutawayRule(warehouse_id=warehouse_id,zone=zone)
@@ -693,7 +726,7 @@ def tasks():
         p=getint('product_id');src=getint('source_id',False);dst=getint('dest_id',False)
         if kind=='receipt' and not dst or kind=='issue' and not src or kind=='transfer' and (not src or not dst or src==dst):raise StockError('Doplň správne pozície.')
         pallet=None
-        if kind=='receipt':
+        if kind in ('receipt','transfer'):
             ph=pallet_dimension(request.form.get('pallet_height_cm',''),'Výška palety')
             pw=pallet_dimension(request.form.get('pallet_width_cm','80'),'Šírka palety')
             pd=pallet_dimension(request.form.get('pallet_depth_cm','120'),'Hĺbka palety')
@@ -753,11 +786,16 @@ def lookup():
     q=request.args.get('q','').strip()[:120]
     if not q:return redirect(url_for('mobile'))
     product=g.db.scalar(select(Product).where((Product.sku==q)|(Product.barcode==q)))
-    loc=g.db.get(Location,int(q[4:])) if q.startswith('LOC:') and q[4:].isdigit() else g.db.scalar(select(Location).where(Location.code==q))
+    locs=[]
+    if not product:
+        if q.startswith('LOC:') and q[4:].isdigit():
+            found=g.db.get(Location,int(q[4:]));locs=[found] if found else []
+        else:
+            locs=g.db.scalars(select(Location).where(Location.code==q)).all()
     stocks=[]
     if product:stocks=g.db.execute(select(Stock).where(Stock.product_id==product.id,Stock.qty>0)).scalars().all()
-    elif loc:stocks=g.db.execute(select(Stock).where(Stock.location_id==loc.id,Stock.qty>0)).scalars().all()
-    return render_template('lookup.html',q=q,product=product,loc=loc,stocks=stocks)
+    elif locs:stocks=g.db.execute(select(Stock).where(Stock.location_id.in_([l.id for l in locs]),Stock.qty>0)).scalars().all()
+    return render_template('lookup.html',q=q,product=product,locs=locs,stocks=stocks)
 
 @app.get('/label/<kind>/<int:oid>')
 @login_required
@@ -811,6 +849,26 @@ def users():
         g.db.add(User(username=username,password_hash=generate_password_hash(pw),role=role))
         g.db.commit();flash('Používateľ vytvorený.','success');return redirect(url_for('users'))
     return render_template('users.html',users=g.db.execute(select(User).order_by(User.username)).scalars().all())
+
+@app.post('/users/<int:uid>')
+@roles('admin')
+@form_or_error
+def update_user(uid):
+    from flask import g
+    user=g.db.get(User,uid)
+    if user is None:abort(404)
+    role=request.form.get('role','');active='active' in request.form;pw=request.form.get('password','')
+    if role not in ('admin','manager','operator','viewer'):raise StockError('Neplatná rola.')
+    if pw and len(pw)<12:raise StockError('Heslo musí mať minimálne 12 znakov.')
+    # The acting admin stays an active admin, so at least one always exists.
+    if user.id==g.user.id and (role!='admin' or not active):raise StockError('Vlastný účet nemôžeš deaktivovať ani mu odobrať rolu správcu.')
+    user.role=role;user.active=active
+    if pw:
+        user.password_hash=generate_password_hash(pw)
+        g.db.execute(delete(LoginAttempt).where(LoginAttempt.username==user.username.lower()))
+        if user.id==g.user.id:session['pv']=password_version(user)
+    g.db.add(Audit(user_id=g.user.id,action='user.edit',detail=f'id={uid};role={role};active={active};heslo={"zmenené" if pw else "bez zmeny"}'))
+    g.db.commit();flash('Účet upravený.','success');return redirect(url_for('users'))
 
 @app.get('/audit')
 @roles('admin','manager')

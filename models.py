@@ -15,6 +15,13 @@ class User(Base):
     role=Column(String(20),default='operator',nullable=False)
     active=Column(Boolean,default=True,nullable=False)
 
+class LoginAttempt(Base):
+    """Failed logins, shared by all web workers."""
+    __tablename__='login_attempts'
+    id=Column(Integer,primary_key=True)
+    username=Column(String(80),nullable=False,index=True)
+    created_at=Column(DateTime(timezone=True),default=now,nullable=False)
+
 class Warehouse(Base):
     __tablename__='warehouses'
     id=Column(Integer,primary_key=True)
