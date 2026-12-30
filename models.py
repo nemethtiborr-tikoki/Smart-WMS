@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from decimal import Decimal
-from sqlalchemy import (create_engine, Column, Integer, String, Numeric, DateTime, Boolean, ForeignKey, Text, UniqueConstraint, Index)
+from sqlalchemy import (create_engine, Column, Integer, String, Numeric, Date, DateTime, Boolean, ForeignKey, Text, UniqueConstraint, Index)
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 import os
 
@@ -175,6 +175,31 @@ class Task(Base):
     product=relationship('Product')
     source=relationship('Location',foreign_keys=[source_id])
     dest=relationship('Location',foreign_keys=[dest_id])
+    assignee=relationship('User')
+    info=relationship('TaskInfo',uselist=False)
+
+class TaskInfo(Base):
+    """Planning, timing, reservation and scan data of a task (added in 1.4)."""
+    __tablename__='task_info'
+    task_id=Column(Integer,ForeignKey('tasks.id'),primary_key=True)
+    priority=Column(Integer,nullable=False,default=3)
+    due_date=Column(Date)
+    reserved_qty=Column(Numeric(14,3),nullable=False,default=0)
+    created_by=Column(Integer,ForeignKey('users.id'))
+    assigned_at=Column(DateTime(timezone=True))
+    started_at=Column(DateTime(timezone=True))
+    source_confirmed_at=Column(DateTime(timezone=True))
+    dest_confirmed_at=Column(DateTime(timezone=True))
+
+class TaskEvent(Base):
+    __tablename__='task_events'
+    id=Column(Integer,primary_key=True)
+    task_id=Column(Integer,ForeignKey('tasks.id'),nullable=False,index=True)
+    at=Column(DateTime(timezone=True),default=now,nullable=False)
+    user_id=Column(Integer,ForeignKey('users.id'))
+    action=Column(String(40),nullable=False)
+    detail=Column(Text,default='',nullable=False)
+    user=relationship('User')
 
 class Count(Base):
     __tablename__='counts'

@@ -1,3 +1,13 @@
+## 1.4.0 – Riadenie skladových úloh
+- Stavy Nová → Pridelená → Rozpracovaná → Dokončená / Zrušená.
+- Automatické prideľovanie najmenej vyťaženému skladníkovi, prevzatie, preradenie, hromadné rozdelenie.
+- Priorita, termín, úlohy po termíne.
+- Potvrdenie zdrojovej a cieľovej pozície skenom (LOC kód alebo kód pozície).
+- Rezervácie zásob a slotov pre nedokončené úlohy.
+- História udalostí, čas trvania, prehľad vyťaženosti.
+- Vytvorenie úlohy priamo zo stránky Operácie.
+- Opravené zarovnanie políčka „Aktívny“ v Používateľoch.
+
 ## 1.3.3 – Opravy a zabezpečenie
 - Opravené prekročenie kapacity cez riadok zásoby s nulovým množstvom.
 - Pravidlá zón povoľujú poschodie 0 a platia aj mimo regálov.

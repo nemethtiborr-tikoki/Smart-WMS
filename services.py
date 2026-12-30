@@ -1,9 +1,15 @@
 """Atomic stock ledger. Quantities use the product's own unit; slot capacity is number of distinct SKU/lot rows."""
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import select, func
-from models import Stock, Movement, Location, Product, Audit, Count, PutawayRule, RackSlot, RackLayout, LocationDimensions, LocationFloor
+from models import Stock, Movement, Location, Product, Audit, Count, PutawayRule, RackSlot, RackLayout, LocationDimensions, LocationFloor, Task
 
 class StockError(ValueError): pass
+
+ACTIVE_TASKS=('open','assigned','in_progress')
+
+def pending_incoming(db):
+    """(location, product, lot) of goods that unfinished tasks will still bring."""
+    return [tuple(r) for r in db.execute(select(Task.dest_id,Task.product_id,Task.lot).where(Task.status.in_(ACTIVE_TASKS),Task.dest_id.is_not(None)))]
 
 def amount(value, positive=True):
     try:
@@ -46,7 +52,7 @@ def process(db,kind,pid,qty,user_id,source_id=None,dest_id=None,lot='',reference
     lock_locations(db,[source_id,dest_id],incoming=() if kind=='adjust_in' else (dest_id,))
     if source_id is not None:
         src=stock_row(db,int(pid),int(source_id),lot)
-        if not src or src.qty-src.reserved<qty: raise StockError('Na zdrojovej pozícii nie je dostatok voľnej zásoby.')
+        if not src or src.qty-src.reserved<qty: raise StockError('Na zdrojovej pozícii nie je dostatok voľnej zásoby (časť môže byť rezervovaná úlohami).')
         src.qty-=qty
     if dest_id is not None:
         dst=can_fit(db,int(dest_id),int(pid),lot,allow_blocked=kind=='adjust_in')
@@ -64,7 +70,7 @@ def inventory(db,pid,lid,lot,actual,user_id):
     current=stock_row(db,pid,lid,safe_lot(lot))
     old=current.qty if current else Decimal('0')
     reserved=current.reserved if current else Decimal('0')
-    if actual<reserved: raise StockError('Skutočné množstvo nesmie byť nižšie než rezervované.')
+    if actual<reserved: raise StockError('Skutočné množstvo je nižšie než rezervované úlohami. Najprv zruš alebo dokonči príslušnú úlohu.')
     delta=actual-old
     mov=None
     if delta:
@@ -116,6 +122,11 @@ def recommend_detailed(db, pid, *, lot='', warehouse_id=None, qty='1', pallet_he
     rules={(r.warehouse_id,r.zone.casefold()):r for r in db.scalars(select(PutawayRule).where(PutawayRule.enabled.is_(True)))}
     by_location={}
     for r in stocks:by_location.setdefault(r.location_id,[]).append(r)
+    # Slots already promised to unfinished tasks count as occupied.
+    for lid,task_pid,task_lot in pending_incoming(db):
+        rows=by_location.setdefault(lid,[])
+        if not any(r.product_id==task_pid and r.lot==task_lot for r in rows):
+            rows.append(Stock(product_id=task_pid,location_id=lid,lot=task_lot))
     slot_by_loc={s.location_id:s for s in slots}
     floors={f.location_id:f.level for f in db.scalars(select(LocationFloor))}
     results=[]

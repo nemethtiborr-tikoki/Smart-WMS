@@ -1,20 +1,22 @@
 import os, secrets, io, base64, hmac, hashlib, time
-from datetime import timedelta
+from datetime import timedelta, timezone, date
 from functools import wraps
 from decimal import Decimal
 from flask import Flask, render_template, request, redirect, url_for, session, flash, abort, Response, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import select, func, delete
 from sqlalchemy.exc import IntegrityError, DatabaseError
-from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, RackLayout, RackSlot, LocationFloor, PutawayRule, LocationDimensions, TaskPallet, LoginAttempt, now
+from models import Base, engine, Session, User, Warehouse, Location, Product, Stock, Movement, Task, Count, Audit, MapObject, RackLayout, RackSlot, LocationFloor, PutawayRule, LocationDimensions, TaskPallet, TaskInfo, TaskEvent, LoginAttempt, now
 from services import process, inventory, recommend, recommend_detailed, StockError, amount, safe_lot, pallet_dimension, location_fits_pallet
+import tasking
+from services import ACTIVE_TASKS
 from occupancy import warehouse_occupancy, location_utilization
 import qrcode
 import qrcode.image.svg
 from reportlab.graphics.barcode import createBarcodeDrawing
 from reportlab.graphics import renderSVG
 
-APP_VERSION='1.3.3'
+APP_VERSION='1.4.0'
 LOGIN_LIMIT=10
 LOGIN_WINDOW=timedelta(minutes=15)
 
@@ -28,6 +30,12 @@ try:
 except DatabaseError: # both web workers may try to create a new table at the same moment
     time.sleep(2)
     Base.metadata.create_all(engine)
+
+try:
+    with Session() as startup_db:
+        tasking.adopt_legacy_tasks(startup_db);startup_db.commit()
+except IntegrityError: # the other web worker adopted them first
+    pass
 
 def password_version(user):
     return hmac.new(app.config['SECRET_KEY'].encode(),user.password_hash.encode(),hashlib.sha256).hexdigest()[:16]
@@ -55,7 +63,9 @@ def close(exception=None):
 def inject():
     from flask import g
     user=getattr(g,'user',None)
-    return {'me':user,'version':APP_VERSION,'can_write':bool(user and user.role in ('admin','manager','operator')),'csrf':session.get('csrf',''),'app_name':'SmartWMS','fmt':lambda v: f'{v:,.3f}'.replace(',',' ').replace('.',',') if v is not None else '–'}
+    return {'kinds':tasking.KINDS,'statuses':tasking.STATUSES,'priorities':tasking.PRIORITIES,'today':tasking.today(),
+            'local':lambda d: (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).astimezone(tasking.TZ).strftime('%d.%m.%Y %H:%M') if d else '—',
+            'me':user,'version':APP_VERSION,'can_write':bool(user and user.role in ('admin','manager','operator')),'csrf':session.get('csrf',''),'app_name':'SmartWMS','fmt':lambda v: f'{v:,.3f}'.replace(',',' ').replace('.',',') if v is not None else '–'}
 
 def login_required(fn):
     @wraps(fn)
@@ -621,6 +631,10 @@ def operations():
         kind=request.form.get('kind')
         if kind not in ('receipt','issue','transfer'):raise StockError('Neplatný typ pohybu.')
         src=getint('source_id',False);dst=getint('dest_id',False);pid=getint('product_id')
+        if 'as_task' in request.form:
+            task=task_from_form(kind,pid,src,dst);g.db.commit()
+            flash(f'Úloha #{task.id} vytvorená. Zásoba sa zmení až po jej dokončení.','success')
+            return redirect(url_for('task_detail',tid=task.id))
         height=request.form.get('pallet_height_cm','').strip()
         if height and kind!='issue':
             if not location_fits_pallet(g.db,dst,height_cm=pallet_dimension(height,'Výška palety'),width_cm=pallet_dimension(request.form.get('pallet_width_cm') or '80','Šírka palety'),depth_cm=pallet_dimension(request.form.get('pallet_depth_cm') or '120','Hĺbka palety')):
@@ -630,7 +644,7 @@ def operations():
     ps=g.db.execute(select(Product).where(Product.active==True).order_by(Product.name)).scalars().all()
     ls=g.db.execute(select(Location).order_by(Location.code)).scalars().all()
     movements=g.db.execute(select(Movement).order_by(Movement.id.desc()).limit(60)).scalars().all()
-    return render_template('operations.html',products=ps,locations=ls,movements=movements)
+    return render_template('operations.html',products=ps,locations=ls,movements=movements,workers=workers())
 
 @app.route('/putaway',methods=['GET','POST'])
 @roles('admin','manager','operator')
@@ -651,10 +665,7 @@ def putaway():
         choices=recommend_detailed(g.db,pid,lot=lot,warehouse_id=wh,qty=qty,pallet_height_cm=pallet_h,pallet_width_cm=pallet_w,pallet_depth_cm=pallet_d)
         if dest_id not in {x['location'].id for x in choices}:
             raise StockError('Zvolená pozícia už nie je vhodná. Obnov odporúčania.')
-        task=Task(kind='receipt',product_id=pid,dest_id=dest_id,qty=qty,
-                  lot=lot,reference=(request.form.get('reference') or '')[:100])
-        g.db.add(task);g.db.flush()
-        g.db.add(TaskPallet(task_id=task.id,width_cm=pallet_w,depth_cm=pallet_d,height_cm=pallet_h))
+        task=tasking.create_task(g.db,g.user,'receipt',pid,qty,dest_id=dest_id,lot=lot,reference=request.form.get('reference',''),pallet=(pallet_w,pallet_d,pallet_h))
         g.db.add(Audit(user_id=g.user.id,action='putaway.task',detail=f'produkt={pid}, pozicia={dest_id}, mnozstvo={qty}'))
         g.db.commit()
         flash('Zaskladňovacia úloha vytvorená. Zásoba sa zvýši až po vykonaní úlohy.','success')
@@ -715,56 +726,158 @@ def inventory_page():
     counts=g.db.execute(select(Count).order_by(Count.id.desc()).limit(40)).scalars().all()
     return render_template('inventory.html',products=ps,locations=ls,counts=counts)
 
+def workers():
+    from flask import g
+    return g.db.scalars(select(User).where(User.active.is_(True),User.role!='viewer').order_by(User.username)).all()
+
+def task_from_form(kind,pid,src,dst):
+    """Shared by the task page and the operations page."""
+    from flask import g
+    pallet=None
+    if dst and kind in ('receipt','transfer'):
+        pallet=(pallet_dimension(request.form.get('pallet_width_cm') or '80','Šírka palety'),
+                pallet_dimension(request.form.get('pallet_depth_cm') or '120','Hĺbka palety'),
+                pallet_dimension(request.form.get('pallet_height_cm',''),'Výška palety'))
+    # Only managers choose the worker or the queue; everybody else gets automatic assignment.
+    choice=request.form.get('assignee','auto') if g.user.role in tasking.MANAGERS else 'auto'
+    if choice not in ('auto','') and not choice.isdigit():raise StockError('Neplatný používateľ.')
+    return tasking.create_task(g.db,g.user,kind,pid,request.form.get('qty',''),src,dst,request.form.get('lot',''),
+                               request.form.get('reference',''),tasking.parse_priority(request.form.get('priority')),
+                               tasking.parse_due(request.form.get('due_date')),pallet,choice or None)
+
+def locked_task(tid):
+    from flask import g
+    task=g.db.execute(select(Task).where(Task.id==tid).with_for_update()).scalar_one_or_none()
+    if not task:abort(404)
+    return task
+
+def task_order(task):
+    info=task.info
+    return (info.priority if info else 3, (info.due_date if info and info.due_date else date.max), task.id)
+
 @app.route('/tasks',methods=['GET','POST'])
 @roles('admin','manager','operator')
 @form_or_error
 def tasks():
     from flask import g
     if request.method=='POST':
-        kind=request.form.get('kind','')
-        if kind not in ('receipt','issue','transfer'):raise StockError('Neplatný typ úlohy.')
-        p=getint('product_id');src=getint('source_id',False);dst=getint('dest_id',False)
-        if kind=='receipt' and not dst or kind=='issue' and not src or kind=='transfer' and (not src or not dst or src==dst):raise StockError('Doplň správne pozície.')
-        pallet=None
-        if kind in ('receipt','transfer'):
-            ph=pallet_dimension(request.form.get('pallet_height_cm',''),'Výška palety')
-            pw=pallet_dimension(request.form.get('pallet_width_cm','80'),'Šírka palety')
-            pd=pallet_dimension(request.form.get('pallet_depth_cm','120'),'Hĺbka palety')
-            if not location_fits_pallet(g.db,dst,height_cm=ph,width_cm=pw,depth_cm=pd):
-                raise StockError('Paleta sa do cieľovej pozície nezmestí alebo chýba nastavená maximálna výška.')
-            pallet=(pw,pd,ph)
-        task=Task(kind=kind,product_id=p,source_id=src,dest_id=dst,qty=amount(request.form.get('qty','')),lot=safe_lot(request.form.get('lot','')),reference=request.form.get('reference','')[:100])
-        g.db.add(task);g.db.flush()
-        if pallet:g.db.add(TaskPallet(task_id=task.id,width_cm=pallet[0],depth_cm=pallet[1],height_cm=pallet[2]))
-        g.db.commit();flash('Úloha vytvorená.','success');return redirect(url_for('tasks'))
-    rows=g.db.execute(select(Task).order_by(Task.id.desc()).limit(100)).scalars().all()
+        task=task_from_form(request.form.get('kind',''),getint('product_id'),getint('source_id',False),getint('dest_id',False))
+        g.db.commit()
+        who=f' Pridelená: {task.assignee.username}.' if task.assigned_id else ' Zatiaľ nepridelená.'
+        flash(f'Úloha #{task.id} vytvorená.'+who,'success');return redirect(url_for('tasks'))
+    manager=g.user.role in tasking.MANAGERS
+    view=request.args.get('view') or ('active' if manager else 'mine')
+    active=g.db.scalars(select(Task).where(Task.status.in_(ACTIVE_TASKS))).all()
+    if view=='closed':
+        rows=g.db.scalars(select(Task).where(Task.status.not_in(ACTIVE_TASKS)).order_by(Task.completed_at.desc(),Task.id.desc()).limit(100)).all()
+    else:
+        # operators see their own work plus what they can take over
+        rows=sorted((t for t in active if view=='active' or t.assigned_id in (g.user.id,None)),key=task_order)
+    overview=None
+    if manager:
+        day=tasking.today()
+        done=g.db.scalars(select(Task).where(Task.status=='done',Task.completed_at>=now()-timedelta(days=30))).all()
+        times={}
+        for t in done:
+            minutes=tasking.duration_minutes(t,t.info)
+            if minutes is not None:times.setdefault(t.assigned_id,[]).append(minutes)
+        everybody=[x for t in times.values() for x in t]
+        load=tasking.workload(g.db)
+        overview={'open':sum(t.status=='open' for t in active),'assigned':sum(t.status=='assigned' for t in active),
+                  'running':sum(t.status=='in_progress' for t in active),
+                  'late':sum(bool(t.info and t.info.due_date and t.info.due_date<day) for t in active),
+                  'average':round(sum(everybody)/len(everybody),1) if everybody else None,
+                  'people':[{'user':u,'load':load.get(u.id,0),'done':sum(t.assigned_id==u.id for t in done),
+                             'average':round(sum(times[u.id])/len(times[u.id]),1) if u.id in times else None} for u in workers()]}
     ps=g.db.execute(select(Product).where(Product.active==True).order_by(Product.name)).scalars().all()
     ls=g.db.execute(select(Location).order_by(Location.code)).scalars().all()
-    return render_template('tasks.html',tasks=rows,products=ps,locations=ls)
+    return render_template('tasks.html',tasks=rows,view=view,overview=overview,products=ps,locations=ls,workers=workers())
+
+@app.get('/tasks/<int:tid>')
+@roles('admin','manager','operator')
+def task_detail(tid):
+    from flask import g
+    task=g.db.get(Task,tid)
+    if not task:abort(404)
+    info=g.db.get(TaskInfo,tid)
+    events=g.db.scalars(select(TaskEvent).where(TaskEvent.task_id==tid).order_by(TaskEvent.id)).all()
+    minutes=tasking.duration_minutes(task,info)
+    return render_template('task_detail.html',t=task,info=info,events=events,pallet=g.db.get(TaskPallet,tid),
+                           active=task.status in ACTIVE_TASKS,mine=tasking.may_work(task,g.user),
+                           missing=tasking.missing_scans(task,info),minutes=round(minutes,1) if minutes is not None else None,workers=workers())
+
+def task_action(tid,action,message):
+    from flask import g
+    task=locked_task(tid)
+    action(task)
+    g.db.commit();flash(message,'success')
+    return redirect(url_for('task_detail',tid=tid))
+
+@app.post('/tasks/<int:tid>/take')
+@roles('admin','manager','operator')
+@form_or_error
+def take_task(tid):
+    from flask import g
+    return task_action(tid,lambda t:tasking.take(g.db,t,g.user),'Úloha je tvoja.')
+
+@app.post('/tasks/<int:tid>/start')
+@roles('admin','manager','operator')
+@form_or_error
+def start_task(tid):
+    from flask import g
+    return task_action(tid,lambda t:tasking.start(g.db,t,g.user),'Úloha začatá.')
+
+@app.post('/tasks/<int:tid>/confirm')
+@roles('admin','manager','operator')
+@form_or_error
+def confirm_task(tid):
+    from flask import g
+    return task_action(tid,lambda t:tasking.confirm(g.db,t,g.user,request.form.get('which',''),request.form.get('code','')),'Pozícia potvrdená.')
 
 @app.post('/tasks/<int:tid>/complete')
 @roles('admin','manager','operator')
 @form_or_error
 def complete_task(tid):
     from flask import g
-    task=g.db.execute(select(Task).where(Task.id==tid).with_for_update()).scalar_one_or_none()
-    if not task:abort(404)
-    if task.status!='open':raise StockError('Úloha už bola spracovaná.')
-    pallet=g.db.get(TaskPallet,tid)
-    if pallet and task.dest_id is not None:
-        if not location_fits_pallet(g.db,task.dest_id,height_cm=pallet.height_cm,width_cm=pallet.width_cm,depth_cm=pallet.depth_cm):
-            raise StockError('Rozmery palety už nezodpovedajú cieľovej pozícii. Uprav rozmery pozície alebo zruš úlohu a zvoľ inú.')
-    process(g.db,task.kind,task.product_id,task.qty,g.user.id,task.source_id,task.dest_id,task.lot,task.reference,note=f'Úloha #{tid}' + (f'; paleta {pallet.width_cm}x{pallet.depth_cm}x{pallet.height_cm} cm' if pallet else ''))
-    task.status='done';task.completed_at=now();task.assigned_id=g.user.id
-    g.db.commit();flash('Úloha vykonaná a zaúčtovaná.','success');return redirect(url_for('tasks'))
+    return task_action(tid,lambda t:tasking.complete(g.db,t,g.user),'Úloha vykonaná a zaúčtovaná.')
 
 @app.post('/tasks/<int:tid>/cancel')
 @roles('admin','manager')
+@form_or_error
 def cancel_task(tid):
     from flask import g
-    t=g.db.execute(select(Task).where(Task.id==tid).with_for_update()).scalar_one_or_none()
-    if not t:abort(404)
-    if t.status=='open':t.status='cancelled';save_action('task.cancel',str(tid))
+    return task_action(tid,lambda t:tasking.cancel(g.db,t,g.user),'Úloha zrušená, rezervácia uvoľnená.')
+
+@app.post('/tasks/<int:tid>/plan')
+@roles('admin','manager')
+@form_or_error
+def plan_task(tid):
+    from flask import g
+    def apply(task):
+        if task.status not in ACTIVE_TASKS:raise StockError('Úloha je už uzavretá.')
+        info=tasking.info_for(g.db,task)
+        info.priority=tasking.parse_priority(request.form.get('priority'))
+        info.due_date=tasking.parse_due(request.form.get('due_date'))
+        tasking.log(g.db,task,g.user.id,'plan',f'priorita {tasking.PRIORITIES[info.priority]}, termín {info.due_date or "bez termínu"}')
+        choice=request.form.get('assignee','')
+        if choice=='auto':
+            if not tasking.auto_assign(g.db,task,g.user.id):raise StockError('Nie je žiadny aktívny skladník.')
+        else:
+            user=g.db.get(User,int(choice)) if choice.isdigit() else None
+            if (user.id if user else None)!=task.assigned_id:tasking.assign(g.db,task,user,g.user.id)
+    return task_action(tid,apply,'Úloha upravená.')
+
+@app.post('/tasks/distribute')
+@roles('admin','manager')
+@form_or_error
+def distribute_tasks():
+    from flask import g
+    queue=g.db.scalars(select(Task).where(Task.status=='open',Task.assigned_id.is_(None)).with_for_update()).all()
+    count=0
+    for task in sorted(queue,key=task_order):
+        if tasking.auto_assign(g.db,task,g.user.id):count+=1
+    if queue and not count:raise StockError('Nie je žiadny aktívny skladník.')
+    g.db.commit();flash(f'Pridelené úlohy: {count}.','success')
     return redirect(url_for('tasks'))
 
 @app.get('/stock')
@@ -863,6 +976,7 @@ def update_user(uid):
     # The acting admin stays an active admin, so at least one always exists.
     if user.id==g.user.id and (role!='admin' or not active):raise StockError('Vlastný účet nemôžeš deaktivovať ani mu odobrať rolu správcu.')
     user.role=role;user.active=active
+    if not active or role=='viewer':tasking.release_user_tasks(g.db,user.id,g.user.id)
     if pw:
         user.password_hash=generate_password_hash(pw)
         g.db.execute(delete(LoginAttempt).where(LoginAttempt.username==user.username.lower()))

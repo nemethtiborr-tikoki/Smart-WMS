@@ -30,3 +30,12 @@
 .rack-cell.occupancy-empty{background:#eef1f5;border-color:#a5adb9}.rack-cell.occupancy-free{background:#e2f5eb;border-color:#259365}.rack-cell.occupancy-almost{background:#fff1d2;border-color:#d2952f}.rack-cell.occupancy-full{background:#ffe5e1;border-color:#c94742}.rack-cell.occupancy-blocked{background:repeating-linear-gradient(45deg,#dae0e8 0,#dae0e8 10px,#c3cad6 10px,#c3cad6 20px);border-color:#495a71}.rack-cell.rack-unassigned{background:#fafbfc;border-style:dashed;opacity:.7}
 .rack-cell .occupancy-meter{background:#c7cfd9;width:100%;height:8px}.rack-cell .occupancy-meter i{background:#356a9a}.rack-cell.occupancy-almost .occupancy-meter i{background:#cb8626}.rack-cell.occupancy-full .occupancy-meter i{background:#bf4742}.rack-cell.occupancy-blocked .occupancy-meter i{background:#495a71}.rack-cell .occupancy-percent{font-size:13px;font-variant-numeric:tabular-nums}
 @media(max-width:650px){.map-node .occupancy-percent{display:block}.map-node .occupancy-meter{display:block;height:5px}.occupancy-total{margin-left:0}}
+
+/* 1.4: task workflow */
+form.inline label.check{min-width:0;flex-direction:row;align-items:center;min-height:39px}
+.stats.tasks-stats{grid-template-columns:repeat(5,minmax(0,1fr))}
+.task-options{border:1px solid var(--line);border-radius:8px;padding:10px;display:grid;gap:10px}.task-options legend{font-size:12px;color:var(--sub)}
+.scan-step{border-top:1px solid var(--line);padding:12px 0}.scan-step h3{margin:0 0 8px;font-size:16px}
+.button.mini-link{font-size:11px;padding:5px 8px}
+@media(max-width:850px){.stats.tasks-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+#camera[hidden]{display:none}
